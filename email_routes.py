@@ -91,7 +91,7 @@ def money(amount: int, currency: str) -> str:
     return f"{SYMBOL.get(currency, currency + ' ')}{amount / 100:,.2f}"
 
 
-async def email_order(order: dict, kind: str, extra: Optional[str] = None) -> bool:
+async def email_order(order: dict, kind: str, extra: Optional[str] = None, attachments: Optional[list] = None) -> bool:
     """Order update to the customer's verified email (no-op otherwise)."""
     if kind not in SUBJECTS or not email_enabled():
         return False
@@ -106,4 +106,4 @@ async def email_order(order: dict, kind: str, extra: Optional[str] = None) -> bo
     track = order.get("tracking_url")
     button = ("Track your parcel", track) if kind == "shipped" and track else (("Complete your order", f"{SITE}/orders") if kind == "reminder" else ("View your orders", f"{SITE}/orders"))
     text = "\n".join(paras + [f"{k}: {v}" for k, v in rows] + [f"{button[0]}: {button[1]}"])
-    return await send_email(u["email"], f"{title} · #{ref}", layout(title, paras, button, rows), text)
+    return await send_email(u["email"], f"{title} · #{ref}", layout(title, paras, button, rows), text, attachments)

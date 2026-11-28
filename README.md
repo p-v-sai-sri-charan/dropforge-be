@@ -36,6 +36,10 @@ Restore: download a dump from R2, then `docker compose exec -T mongo mongorestor
 | `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | Older image storage. Needed until existing files are moved to R2 |
 | `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` | Payments (enable international payments and AED in Razorpay) |
 | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_VERIFY_SERVICE` | Phone OTP (service SID starts with `VA`) |
+| `RAZORPAY_WEBHOOK_SECRET` | Razorpay webhook: confirms payments even if the customer closes the app mid-payment; refund status |
+| `NIMBUSPOST_*`, `PRINT_DAYS`, `TRACKING_URL` | NimbusPost courier booking, labels, tracking and checkout delivery dates (see below) |
+| `GSTIN`, `BUSINESS_*`, `INVOICE_PREFIX`, `GST_HSN_*`, `GST_RATE_*` | GST tax invoices |
+| `SENTRY_DSN` | Error monitoring |
 | `RATE_LIMIT_*` | Optional per-IP, per-minute limits |
 
 ## Image storage (Cloudflare R2)
@@ -50,6 +54,32 @@ Restore: download a dump from R2, then `docker compose exec -T mongo mongorestor
    After checking the site, `--delete-source` removes the Cloudinary copies; then the Cloudinary variables can go.
 
 Thumbnails: `/api/files/<path>?w=480` returns a WEBP no wider than 240 / 480 / 960 px, made once and kept in R2.
+
+## Payments, shipping and invoices
+
+- **Razorpay webhook.** Dashboard → Accounts & Settings → Webhooks → add `https://<api>/api/webhooks/razorpay` with
+  events `order.paid`, `payment.captured`, `refund.processed`, `refund.failed`, and a secret (also in `RAZORPAY_WEBHOOK_SECRET`).
+  A checker also asks Razorpay every 5 minutes about orders still "awaiting payment", so a paid order is never lost.
+- **Refunds.** Cancelled orders with a refund due get a REFUND button in the admin orders page (full amount, via Razorpay).
+- **NimbusPost.** Fill `NIMBUSPOST_EMAIL` / `NIMBUSPOST_PASSWORD` and the `NIMBUSPOST_PICKUP_*` address. Checkout then shows
+  "Arrives by …" (fastest courier + `PRINT_DAYS` working days) and blocks pincodes no courier serves. In admin orders,
+  BOOK COURIER lists couriers by price, books one, and gives the AWB and label. Add the webhook
+  `https://<api>/api/webhooks/nimbuspost?key=<NIMBUSPOST_WEBHOOK_KEY>`; the order moves to shipped / delivered by itself
+  (customers get SMS / push / email). Tracking is also re-checked every 2 hours in case a webhook is missed.
+- **Pincodes.** Area, city and state come from India Post (cached), so the checkout fills them from the pincode.
+- **Invoices.** Numbered per financial year (`DF/26-27/00001`), CGST+SGST inside your state, IGST outside. Prices are
+  GST-inclusive; apparel is 5% up to ₹2,500 a piece and 18% above. Confirm HSN codes and rates with your CA.
+
+## Monitoring and drills
+
+- **Uptime.** In UptimeRobot (free) add an HTTP(s) monitor for `https://<api>/api/health` (checks Mongo; returns 503 if the
+  database is down) with a keyword monitor for `"status":"ok"`, plus one for `https://dropforge.in`. Alerts by email / Telegram.
+- **Errors.** Create a Sentry project (Python / FastAPI) and put its DSN in `SENTRY_DSN`; for the app, set
+  `EXPO_PUBLIC_SENTRY_DSN` in the frontend.
+- **Restore drill (monthly).** `bash scripts/restore_drill.sh` downloads the newest R2 dump, restores it into a throwaway
+  database, compares counts with live and drops the copy. `python scripts/fetch_backup.py --list` shows the dumps.
+- **Load test.** `k6 run -e API=https://<api> scripts/loadtest.js` (ramps to 100 simultaneous shoppers). See the notes at
+  the top of the file about the per-IP rate limit.
 
 ## Local development
 

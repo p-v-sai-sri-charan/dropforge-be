@@ -46,6 +46,8 @@ import account_routes
 import email_routes
 import reviews_routes
 import analytics_routes
+import payments_routes
+import shipping_routes
 import reminders
 
 anthropic_client = AsyncAnthropic(api_key=os.environ['ANTHROPIC_API_KEY'])
@@ -200,7 +202,8 @@ async def ai_generate_svg(body: SvgBody, request: Request, user: Optional[dict] 
 app.include_router(api_router)
 for r in (geo.router, auth_routes.router, designs_routes.router, files_routes.router, imagegen_routes.router, fonts_routes.router, badges_routes.router, moderation_routes.router,
           orders_routes.router, store_routes.router, share_page.router, tracking_routes.router, push_routes.router, account_routes.router, email_routes.router,
-          reviews_routes.router, analytics_routes.router):
+          reviews_routes.router, analytics_routes.router, payments_routes.router,
+          shipping_routes.router):
     app.include_router(r)
 
 
@@ -227,7 +230,11 @@ async def startup():
     await push_routes.ensure_indexes()
     await email_routes.ensure_indexes()
     await reviews_routes.ensure_indexes()
+    await payments_routes.ensure_indexes()
+    await shipping_routes.ensure_indexes()
     asyncio.create_task(reminders.run_forever())  # abandoned-checkout reminders
+    asyncio.create_task(payments_routes.run_forever())  # confirms payments whose checkout callback never arrived
+    asyncio.create_task(shipping_routes.run_forever())  # courier status for booked parcels (backup to the webhook)
     asyncio.create_task(_prepare_database())  # indexes + one-time data fixes, without delaying startup
 
 app.middleware("http")(rate_limit)  # inside CORS so 429s carry CORS headers

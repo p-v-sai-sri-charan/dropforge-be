@@ -14,14 +14,15 @@ RULES = [
     ("/api/ai", "ai", int(os.environ.get("RATE_LIMIT_AI_PER_MIN", "20"))),
     ("/api/upload", "upload", int(os.environ.get("RATE_LIMIT_UPLOAD_PER_MIN", "30"))),
     ("/api/admin", "admin", int(os.environ.get("RATE_LIMIT_ADMIN_PER_MIN", "60"))),
+    ("/api/shipping", "shipping", int(os.environ.get("RATE_LIMIT_SHIPPING_PER_MIN", "30"))),  # pincode lookups
     ("/api/track", "track", int(os.environ.get("RATE_LIMIT_TRACK_PER_MIN", "60"))),  # anonymous analytics writes
 ]
-EXEMPT = ("/api/health",)
+EXEMPT = ("/api/health", "/api/webhooks/")  # webhooks are signature-checked and come in bursts from a few IPs
 
 
 async def rate_limit(request: Request, call_next):
     path = request.url.path
-    if request.method == "OPTIONS" or path in EXEMPT or not path.startswith("/api"):
+    if request.method == "OPTIONS" or (path in EXEMPT or path.startswith(EXEMPT[1:])) or not path.startswith("/api"):
         return await call_next(request)
     bucket, limit = "all", DEFAULT_PER_MIN
     for prefix, name, per_min in RULES:

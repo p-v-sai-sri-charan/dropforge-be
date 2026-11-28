@@ -239,9 +239,15 @@ async def buy_verify(body: VerifyIn, user: dict = Depends(current_user)):
     expected = hmac.new(secret.encode(), f"{saved['razorpay_order_id']}|{body.razorpay_payment_id}".encode(), hashlib.sha256).hexdigest()
     if not secret or not hmac.compare_digest(expected, body.razorpay_signature):
         raise HTTPException(400, "Payment could not be verified")
-    done = await db.credit_orders.update_one({"_id": saved["_id"], "status": "created"},
-                                             {"$set": {"status": "paid", "payment_id": body.razorpay_payment_id, "paid_at": datetime.now(timezone.utc).isoformat()}})
-    if done.modified_count:  # credit only on the first verification
-        await _wallet(user)
-        await db.ai_credits.update_one({"user_id": user["id"]}, {"$inc": {"paid": saved["credits"]}})
+    await fulfil_credits(saved, body.razorpay_payment_id, "checkout")
     return await _status(user)
+
+
+async def fulfil_credits(saved: dict, payment_id: str, source: str = "checkout") -> bool:
+    """Adds bought AI credits once, whoever confirms the payment first (checkout callback, webhook or checker)."""
+    done = await db.credit_orders.update_one({"_id": saved["_id"], "status": "created"},
+                                             {"$set": {"status": "paid", "payment_id": payment_id, "paid_via": source, "paid_at": datetime.now(timezone.utc).isoformat()}})
+    if done.modified_count:
+        await _wallet({"id": saved["user_id"]})
+        await db.ai_credits.update_one({"user_id": saved["user_id"]}, {"$inc": {"paid": saved["credits"]}})
+    return bool(done.modified_count)

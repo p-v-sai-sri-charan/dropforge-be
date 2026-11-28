@@ -17,7 +17,7 @@ def _this_modules_db():
         m.db = mdb
     os.environ.update(EMAIL_FROM="DropForge <orders@dropforge.in>", RESEND_API_KEY="re_test")
 
-    async def fake_send(to, subject, html_body, text_body):
+    async def fake_send(to, subject, html_body, text_body, attachments=None):
         sent.append({"to": to, "subject": subject, "html": html_body, "text": text_body})
         return True
     email_routes.send_email = fake_send

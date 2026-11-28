@@ -22,7 +22,7 @@ def _this_modules_db():
     async def fake_push(uid, title, body, data=None):
         pushed.append((uid, title)); return 1
 
-    async def fake_email(order, kind, extra=None):
+    async def fake_email(order, kind, extra=None, attachments=None):
         emailed.append((order["id"], kind)); return True
     for m in (orders_routes, reminders):
         m.notify_user = fake_push

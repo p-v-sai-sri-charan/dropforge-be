@@ -1,6 +1,7 @@
 """Transactional email (verification codes, order updates). Uses Resend (RESEND_API_KEY) or any SMTP server
 (SMTP_HOST / SMTP_PORT / SMTP_USER / SMTP_PASSWORD); off when neither is configured. Never raises: an email that
 can't be sent must not break the flow that triggered it."""
+import base64
 import html
 import logging
 import os
@@ -30,7 +31,8 @@ def _smtp_send(msg: EmailMessage):
         s.send_message(msg)
 
 
-async def send_email(to: Optional[str], subject: str, html_body: str, text_body: str) -> bool:
+async def send_email(to: Optional[str], subject: str, html_body: str, text_body: str, attachments: Optional[list] = None) -> bool:
+    """attachments: [(filename, bytes, mime type)], e.g. the order's PDF invoice."""
     if not (to and email_enabled()):
         return False
     sender = os.environ["EMAIL_FROM"]  # e.g. "DropForge <orders@dropforge.in>"
@@ -40,7 +42,8 @@ async def send_email(to: Optional[str], subject: str, html_body: str, text_body:
                 r = await http.post(
                     "https://api.resend.com/emails",
                     headers={"Authorization": f"Bearer {os.environ['RESEND_API_KEY']}"},
-                    json={"from": sender, "to": [to], "subject": subject, "html": html_body, "text": text_body},
+                    json={"from": sender, "to": [to], "subject": subject, "html": html_body, "text": text_body,
+                          **({"attachments": [{"filename": n, "content": base64.b64encode(b).decode()} for n, b, _ in attachments]} if attachments else {})},
                 )
                 r.raise_for_status()
         else:
@@ -48,6 +51,9 @@ async def send_email(to: Optional[str], subject: str, html_body: str, text_body:
             msg["From"], msg["To"], msg["Subject"] = sender, to, subject
             msg.set_content(text_body)
             msg.add_alternative(html_body, subtype="html")
+            for name, data, mime in attachments or []:
+                main, sub = mime.split("/", 1)
+                msg.add_attachment(data, maintype=main, subtype=sub, filename=name)
             await run_in_threadpool(_smtp_send, msg)
         return True
     except Exception as e:

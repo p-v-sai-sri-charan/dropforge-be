@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from config_store import LABELS, load_config
-from core import check_pin, client_ip, current_user, db, ist_day
+from core import check_pin, client_ip, current_user, db, is_admin_phone, ist_day
 from email_routes import email_order
 from push import notify_user
 from tracking_routes import Attribution
@@ -31,7 +31,9 @@ class Shipping(BaseModel):
     name: str = Field(min_length=2, max_length=80)
     phone: str = Field(min_length=6, max_length=20)
     line1: str = Field(min_length=3, max_length=200)
+    line2: str = Field(default="", max_length=120)  # area / locality (India: picked from the pincode's post offices)
     city: str = Field(min_length=2, max_length=80)
+    state: str = Field(default="", max_length=60)
     postal: str = Field(min_length=3, max_length=12)
     country: str = Field(min_length=2, max_length=56)
 
@@ -154,6 +156,16 @@ async def features():
 async def create_order(body: OrderIn, user: dict = Depends(current_user)):
     if not body.shipping:
         raise HTTPException(400, "Add a shipping address")
+    if body.shipping.country.strip().lower() in ("india", "in"):
+        from shipping import pincode_info
+
+        pin = re.sub(r"\s", "", body.shipping.postal)
+        if not re.fullmatch(r"[1-9][0-9]{5}", pin):
+            raise HTTPException(400, "Enter a 6-digit pincode")
+        info = await pincode_info(pin)
+        if info and not body.shipping.state:  # state is needed for the GST invoice and the courier
+            body.shipping.state = info["state"]
+        body.shipping.postal = pin
     if not payments_enabled():
         raise HTTPException(503, "Card payments aren't set up yet")
     q = await quote_for(user, body)
@@ -231,15 +243,24 @@ async def verify_order(body: VerifyIn, user: dict = Depends(current_user)):
     expected = hmac.new(secret.encode(), f"{saved['razorpay_order_id']}|{body.razorpay_payment_id}".encode(), hashlib.sha256).hexdigest()
     if not secret or not hmac.compare_digest(expected, body.razorpay_signature):
         raise HTTPException(400, "Payment could not be verified")
+    await fulfil_paid(saved, body.razorpay_payment_id, {"signature": body.razorpay_signature}, source="checkout")
+    doc = await db.orders.find_one({"_id": saved["_id"]})
+    return _public(doc)
+
+
+async def fulfil_paid(saved: dict, payment_id: str, extra: Optional[dict] = None, source: str = "checkout") -> bool:
+    """Marks an order paid and does everything that follows (stock, discount use, creator commission, customer told).
+    Called by the checkout callback, the Razorpay webhook and the payment checker; whichever comes first does the work
+    (the status change is atomic), the others find nothing to do. Returns True if this call did it."""
     now = datetime.now(timezone.utc).isoformat()
     r = await db.orders.update_one(
         {"_id": saved["_id"], "status": "created"},
         {
-            "$set": {"status": "paid", "payment_id": body.razorpay_payment_id, "signature": body.razorpay_signature, "paid_at": now},
+            "$set": {"status": "paid", "payment_id": payment_id, "paid_at": now, "paid_via": source, **(extra or {})},
             "$push": {"history": {"status": "paid", "at": now}},
         },
     )
-    if r.modified_count:  # first verification only: stock, discount usage, creator commission
+    if r.modified_count:  # first confirmation only: stock, discount usage, creator commission
         if saved.get("product_id"):
             ok = await db.catalog_products.update_one(
                 {"id": saved["product_id"], f"stock.{saved['size']}": {"$gte": saved["qty"]}}, {"$inc": {f"stock.{saved['size']}": -saved["qty"]}}
@@ -257,9 +278,36 @@ async def verify_order(body: VerifyIn, user: dict = Depends(current_user)):
                 "currency": saved["currency"], "pct": pct, "amount": int(round(saved["amount"] * pct / 100)), "status": "pending", "created_at": now,
             })
         await notify_user(saved["user_id"], "Order confirmed", f"We got your order for {saved['design_name']}. We'll let you know when it ships.", {"url": "/orders"})
-        await email_order({**saved, "status": "paid"}, "paid")
-    doc = await db.orders.find_one({"_id": saved["_id"]})
-    return _public(doc)
+        await email_order({**saved, "status": "paid"}, "paid", attachments=await _invoice_attachment(saved))
+    return bool(r.modified_count)
+
+
+async def _invoice_attachment(saved: dict) -> Optional[list]:
+    """The invoice PDF for the "order confirmed" email (numbered now, so the series follows payment order)."""
+    try:
+        import invoices
+
+        o = await db.orders.find_one({"_id": saved["_id"]})
+        return [(invoices.filename({**o, "invoice_no": await invoices.assign_number(o)}), await invoices.render(o), "application/pdf")]
+    except Exception as e:  # an invoice problem must never block the order
+        logger.warning("invoice for %s failed: %s", saved.get("id"), e)
+        return None
+
+
+@router.get("/orders/{oid}/invoice.pdf")
+async def invoice_pdf(oid: str, user: dict = Depends(current_user)):
+    """The customer's (or the admin's) PDF invoice for a paid order."""
+    import invoices
+    from fastapi.responses import Response
+
+    o = await db.orders.find_one({"id": oid})
+    if not o or (o["user_id"] != user["id"] and not is_admin_phone(user.get("phone"))):
+        raise HTTPException(404, "Order not found")
+    if o["status"] == "created":
+        raise HTTPException(400, "Invoices are available once the order is paid")
+    data = await invoices.render(o)
+    o = await db.orders.find_one({"id": oid})
+    return Response(data, media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="{invoices.filename(o)}"', "Cache-Control": "private, no-store"})
 
 
 class TrackingIn(BaseModel):
@@ -310,25 +358,33 @@ async def set_status(oid: str, body: StatusIn, request: Request, x_admin_pin: Op
         raise HTTPException(404, "Order not found")
     if o["status"] == "created":
         raise HTTPException(400, "This order hasn't been paid yet")
-    flow = ["paid", "printed", "shipped", "delivered"]
     if o["status"] in ("cancelled", "delivered"):
         raise HTTPException(400, f"This order is already {o['status']}")
-    if body.status != "cancelled" and flow.index(body.status) <= flow.index(o["status"]):
+    if body.status != "cancelled" and FLOW.index(body.status) <= FLOW.index(o["status"]):
         raise HTTPException(400, "Orders can only move forward: paid → printed → shipped → delivered")
-    if body.status == "cancelled":
+    return await change_status(o, body.status, tracking_fields(body) if body.status == "shipped" else {})
+
+
+FLOW = ["paid", "printed", "shipped", "delivered"]
+
+
+async def change_status(o: dict, status: str, extra: Optional[dict] = None) -> dict:
+    """Moves an order to a new status and tells the customer (SMS, app, email). Used by the admin and by courier updates."""
+    oid = o["id"]
+    if status == "cancelled":
         if o.get("product_id") and not o.get("stock_issue"):
             await db.catalog_products.update_one({"id": o["product_id"]}, {"$inc": {f"stock.{o['size']}": o["qty"]}})
         await db.earnings.update_many({"order_id": oid, "status": "pending"}, {"$set": {"status": "void"}})
     now = datetime.now(timezone.utc).isoformat()
-    patch = {"status": body.status, **({"refund_due": True} if body.status == "cancelled" else {}), **(tracking_fields(body) if body.status == "shipped" else {})}
-    await db.orders.update_one({"id": oid}, {"$set": patch, "$push": {"history": {"status": body.status, "at": now}}})
+    patch = {"status": status, **({"refund_due": True} if status == "cancelled" else {}), **(extra or {})}
+    await db.orders.update_one({"id": oid}, {"$set": patch, "$push": {"history": {"status": status, "at": now}}})
     phone = o.get("phone") or (await db.users.find_one({"id": o["user_id"]}, {"phone": 1}) or {}).get("phone")
     sms = bool(phone) and await run_in_threadpool(
-        send_sms, phone, f"DropForge: your order #{oid[:8].upper()} ({o['design_name']}) is now {body.status.upper()}."
+        send_sms, phone, f"DropForge: your order #{oid[:8].upper()} ({o['design_name']}) is now {status.upper()}."
     )
-    pushed = await notify_user(o["user_id"], PUSH_TITLES[body.status], f"Order #{oid[:8].upper()} - {o['design_name']}", {"url": "/orders"})
+    pushed = await notify_user(o["user_id"], PUSH_TITLES[status], f"Order #{oid[:8].upper()} - {o['design_name']}", {"url": "/orders"})
     doc = await db.orders.find_one({"id": oid})
-    emailed = await email_order(doc, body.status)
+    emailed = await email_order(doc, status)
     return {**_public(doc), "sms_sent": sms, "push_sent": pushed, "email_sent": emailed}
 
 
