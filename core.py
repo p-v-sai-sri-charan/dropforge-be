@@ -22,32 +22,58 @@ JWT_SECRET = os.environ["JWT_SECRET"]
 TOKEN_DAYS = 30
 
 
-def make_token(user_id: str) -> str:
-    return jwt.encode({"sub": user_id, "exp": int(time.time()) + TOKEN_DAYS * 86400}, JWT_SECRET, algorithm="HS256")
+MEDIA_HOURS = 12
 
 
-def _decode(token: str) -> Optional[str]:
+def make_token(user_id: str, version: int = 0) -> str:
+    """Session token (sent in the Authorization header). `v` lets "sign out everywhere" invalidate old tokens."""
+    return jwt.encode({"sub": user_id, "v": version, "exp": int(time.time()) + TOKEN_DAYS * 86400}, JWT_SECRET, algorithm="HS256")
+
+
+def make_media_token(user_id: str, version: int = 0) -> str:
+    """Short-lived token for links the browser opens itself (images, invoice PDFs), so the 30-day session token never
+    sits in URLs, server logs or browser history. It can only read files and invoices, nothing else."""
+    return jwt.encode({"sub": user_id, "v": version, "scope": "media", "exp": int(time.time()) + MEDIA_HOURS * 3600}, JWT_SECRET, algorithm="HS256")
+
+
+def _claims(token: str) -> Optional[dict]:
     if not token:
         return None
     try:
-        return jwt.decode(token, JWT_SECRET, algorithms=["HS256"]).get("sub")
+        return jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
     except jwt.PyJWTError:
         return None
 
 
-async def current_user(authorization: Optional[str] = Header(None), token: Optional[str] = Query(None)) -> dict:
-    user = await optional_user(authorization, token)
+def _decode(token: str) -> Optional[str]:
+    """User id of a session token (media tokens are refused here: they only work as ?token= on file links)."""
+    c = _claims(token)
+    return c.get("sub") if c and c.get("scope") != "media" else None
+
+
+async def current_user(request: Request, authorization: Optional[str] = Header(None), token: Optional[str] = Query(None)) -> dict:
+    user = await optional_user(request, authorization, token)
     if not user:
         raise HTTPException(status_code=401, detail="Please sign in")
     return user
 
 
-async def optional_user(authorization: Optional[str] = Header(None), token: Optional[str] = Query(None)) -> Optional[dict]:
-    raw = (authorization or "").removeprefix("Bearer ").strip() or (token or "")
-    uid = _decode(raw) if raw else None
-    if not uid:
+def _link_path(path: str) -> bool:
+    """Requests a browser makes on its own (image tags, opening an invoice), which can't send an Authorization header."""
+    return path.startswith("/api/files/") or path.endswith("/invoice.pdf")
+
+
+async def optional_user(request: Request, authorization: Optional[str] = Header(None), token: Optional[str] = Query(None)) -> Optional[dict]:
+    header = (authorization or "").removeprefix("Bearer ").strip()
+    if not header and not _link_path(request.url.path):
+        token = None  # ?token= only works on file / invoice links
+    c = _claims(header or (token or ""))
+    if not c or (header and c.get("scope") == "media"):  # a media token is never a session
         return None
-    return await db.users.find_one({"id": uid}, {"_id": 0})
+    user = await db.users.find_one({"id": c.get("sub")}, {"_id": 0})
+    if user and int(c.get("v", 0)) != int(user.get("token_v", 0)):  # signed out everywhere since this token was made
+        return None
+    return user
 
 
 _CLOUDFLARE = [ipaddress.ip_network(n) for n in (

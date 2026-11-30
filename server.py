@@ -242,11 +242,29 @@ app.add_middleware(
     CORSMiddleware,
     allow_credentials=False,  # auth is a bearer token, not cookies
     allow_origins=[o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()],
-    allow_origin_regex=r"http://localhost(:\d+)?",
+    allow_origin_regex=None if _prod else r"http://localhost(:\d+)?",  # local dev only
     allow_methods=["*"],
     allow_headers=["*"],
 )
 app.middleware("http")(admin_context)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    """Safe defaults on every response: no MIME sniffing, no framing, no URLs (with link tokens) leaking via Referer."""
+    response = await call_next(request)
+    h = response.headers
+    h.setdefault("X-Content-Type-Options", "nosniff")
+    h.setdefault("Referrer-Policy", "no-referrer")
+    h.setdefault("X-Frame-Options", "DENY")
+    h.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    if request.url.path.startswith("/api/s/"):  # the public share page (HTML with Razorpay checkout)
+        h.setdefault("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline' https://checkout.razorpay.com; "
+                     "style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://*.razorpay.com; "
+                     "frame-src https://*.razorpay.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+    elif request.url.path.startswith("/api/") and not request.url.path.startswith("/api/files/") and not request.url.path.endswith(".pdf"):
+        h.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+    return response
 
 
 @app.on_event("shutdown")

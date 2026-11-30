@@ -13,7 +13,7 @@ import phonenumbers
 from twilio.base.exceptions import TwilioRestException
 from twilio.rest import Client
 
-from core import client_ip, current_user, db, ist_day, is_admin_phone, make_token
+from core import MEDIA_HOURS, client_ip, current_user, db, ist_day, is_admin_phone, make_media_token, make_token
 from regions import region_for_phone
 
 router = APIRouter(prefix="/api/auth")
@@ -204,7 +204,21 @@ async def verify_otp(body: VerifyBody):
         now = datetime.now(timezone.utc)
         user = {"id": str(uuid.uuid4()), "phone": phone, "created_at": now.isoformat(), "day": ist_day(now)}
         await db.users.insert_one(dict(user))
-    return {"token": make_token(user["id"]), "user": await public_user(user)}
+    return {"token": make_token(user["id"], user.get("token_v", 0)), "user": await public_user(user)}
+
+
+@router.get("/media-token")
+async def media_token(user: dict = Depends(current_user)):
+    """Short-lived token for image and invoice links (?token=), so the session token never goes into a URL."""
+    return {"token": make_media_token(user["id"], user.get("token_v", 0)), "expires_in": MEDIA_HOURS * 3600}
+
+
+@router.post("/logout-all")
+async def logout_all(user: dict = Depends(current_user)):
+    """Signs this account out on every device (e.g. after losing a phone). Returns a fresh token for this device."""
+    await db.users.update_one({"id": user["id"]}, {"$inc": {"token_v": 1}})
+    v = int(user.get("token_v", 0)) + 1
+    return {"token": make_token(user["id"], v)}
 
 
 @router.get("/me")

@@ -164,18 +164,26 @@ def design_srcs(d: dict) -> list:
     return [l["src"] for l in d.get("front", []) + d.get("back", []) if l.get("kind") == "image"] + [d.get("thumb"), d.get("mockup")]
 
 
+async def _read_capped(file: UploadFile) -> bytes:
+    """Reads at most one byte past the limit, so an oversized upload is refused without loading it all into memory."""
+    data = await file.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise HTTPException(413, "Image is too large (max 8 MB)")
+    return data
+
+
 @router.post("/upload")
 async def upload(file: UploadFile = File(...), public: bool = False, user: dict = Depends(current_user)):
     if public and not await db.creators.find_one({"user_id": user["id"], "status": "approved"}, {"_id": 1}):
         raise HTTPException(403, "Only approved creators can upload product photos")
     # Design artwork must be PNG; approved creators may still use JPEG/WEBP for shop product photos.
-    return await store_file(await file.read(), file.content_type or "", user["id"], public, png_only=not public)
+    return await store_file(await _read_capped(file), file.content_type or "", user["id"], public, png_only=not public)
 
 
 @router.post("/admin/upload")
 async def admin_upload(request: Request, file: UploadFile = File(...), x_admin_pin: Optional[str] = Header(None)):
     check_pin(x_admin_pin, client_ip(request))
-    return await store_file(await file.read(), file.content_type or "", "admin", True)
+    return await store_file(await _read_capped(file), file.content_type or "", "admin", True)
 
 
 @router.get("/files/{path:path}")
