@@ -132,7 +132,7 @@ def parse_catalogue(data: bytes) -> list:
 
     wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     ws = wb.worksheets[0]
-    head, out = None, []
+    head, out, seen = None, [], set()
     for row in ws.iter_rows(values_only=True):
         cells = [str(c).strip() if c is not None else "" for c in row]
         if head is None:
@@ -143,8 +143,9 @@ def parse_catalogue(data: bytes) -> list:
         get = lambda k: cells[head[k]] if k in head and head[k] < len(cells) else ""
         sku = get("sku")
         parts = sku.split("-")
-        if len(parts) < 3 or len(sku) > 50:
+        if len(parts) < 3 or len(sku) > 50 or sku in seen:  # Qikink's sheet repeats a few SKUs
             continue
+        seen.add(sku)
         try:
             price = float(get("base price") or 0)
         except ValueError:

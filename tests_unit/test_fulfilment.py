@@ -82,7 +82,7 @@ def _order(oid, **kw):
 
 
 def test_catalogue_upload_and_garments():
-    data = sheet([("MRnHs-Bk-XXL", "Black", 180), ("MRnHs-Bk-M", "Black", 180), ("MRnHs-Wh-M", "White", 180)])
+    data = sheet([("MRnHs-Bk-XXL", "Black", 180), ("MRnHs-Bk-M", "Black", 180), ("MRnHs-Wh-M", "White", 180), ("MRnHs-Wh-M", "White", 180)])
     r = c.post("/api/admin/fulfilment/catalogue", files={"file": ("s.xlsx", data, "application/vnd.ms-excel")}).json()
     assert r == {"skus": 3, "garments": 1}
     g = c.get("/api/admin/fulfilment").json()
