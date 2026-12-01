@@ -250,6 +250,15 @@ def _pickup() -> dict:
     }
 
 
+def _pickup_fields() -> dict:
+    """Where the courier collects the parcel: the warehouse saved in NimbusPost (NIMBUSPOST_WAREHOUSE_ID), or the
+    full pickup address from the NIMBUSPOST_PICKUP_* variables. With a warehouse ID the address isn't sent."""
+    wid = os.environ.get("NIMBUSPOST_WAREHOUSE_ID", "").strip()
+    if wid:
+        return {"warehouse_id": wid}
+    return {"pickup": _pickup()}
+
+
 async def book_shipment(order: dict, courier_id: Optional[str] = None) -> dict:
     """Creates the NimbusPost shipment for a paid order. Returns {awb, courier, courier_id, label, shipment_id}."""
     sh = order.get("shipping") or {}
@@ -270,7 +279,7 @@ async def book_shipment(order: dict, courier_id: Optional[str] = None) -> dict:
             "pincode": sh.get("postal", ""),
             "phone": re.sub(r"\D", "", sh.get("phone") or order.get("phone", ""))[-10:],
         },
-        "pickup": _pickup(),
+        **_pickup_fields(),
         "order_items": [{"name": f"{order.get('design_name', 'Apparel')} ({order.get('size', '')})"[:100], "qty": str(order.get("qty", 1)),
                          "price": str(round(rupees / max(1, order.get("qty", 1)), 2)), "sku": (order.get("product_id") or order.get("product") or "custom")[:40]}],
     }

@@ -80,3 +80,11 @@ def test_email_password_still_work(monkeypatch):
 def test_not_ready_without_credentials():
     _env()
     assert not shipping.nimbus_ready()
+
+
+def test_warehouse_id_replaces_pickup_address(monkeypatch):
+    monkeypatch.setenv("NIMBUSPOST_WAREHOUSE_ID", "12345")
+    assert shipping._pickup_fields() == {"warehouse_id": "12345"}
+    monkeypatch.delenv("NIMBUSPOST_WAREHOUSE_ID")
+    monkeypatch.setenv("NIMBUSPOST_PICKUP_PINCODE", "500081")
+    assert shipping._pickup_fields()["pickup"]["pincode"] == "500081"

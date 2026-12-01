@@ -34,7 +34,7 @@ async def pincode(pin: str):
 # ---------------------------------------------------------------- admin
 def _ready():
     if not shipping.nimbus_ready():
-        raise HTTPException(503, "NimbusPost isn't set up: add NIMBUSPOST_API_KEY + NIMBUSPOST_API_SECRET (or NIMBUSPOST_EMAIL + NIMBUSPOST_PASSWORD) and the NIMBUSPOST_PICKUP_* address")
+        raise HTTPException(503, "NimbusPost isn't set up: add NIMBUSPOST_API_KEY + NIMBUSPOST_API_SECRET (or NIMBUSPOST_EMAIL + NIMBUSPOST_PASSWORD) and NIMBUSPOST_PICKUP_PINCODE (plus NIMBUSPOST_WAREHOUSE_ID or the NIMBUSPOST_PICKUP_* address)")
 
 
 async def _order(oid: str) -> dict:
