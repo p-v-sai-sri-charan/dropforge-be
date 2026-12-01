@@ -29,11 +29,10 @@ GARMENTS = ("tee", "tee3d", "hoodie", "sweatshirt", "sleeveless", "croptop", "to
 DEFAULT_COLORS = {"#FFFFFF": "Wh", "#111111": "Bk", "#C8102E": "Rd", "#1F3A93": "Nb", "#2E7D32": "Gn", "#F2C94C": "MYl",
                   "#9E9E9E": "Gm", "#FF4400": "or", "#E8D5B7": "Be", "#6A1B9A": "Pu", "#F8BBD0": "LBp"}
 DEFAULT_PREFIX = {"tee": "MRnHs", "tee3d": "MRnHs", "hoodie": "UHd", "sweatshirt": "USs", "sleeveless": "MRnSl", "croptop": "FCpTp", "tote": "UTbZp"}
-STUDIO_READY = False
 
 
 class PartnerError(RuntimeError):
-    """The partner's API refused or failed (vs. our own checks)."""  # step 3: flattening studio designs into one print file per side
+    """The partner's API refused or failed (vs. our own checks)."""
 
 
 class GarmentMap(BaseModel):
@@ -119,12 +118,32 @@ async def _studio_plan(order: dict, design: dict) -> dict:
     gm = s.garments.get(garment)
     if not gm or gm.route != "qikink":
         return {"route": "inhouse", "note": ""}
-    if not STUDIO_READY:
-        return {"route": "inhouse", "note": "Studio designs go to Qikink once the print-file step is built"}
     code = gm.colors.get(str(design.get("color") or order.get("color") or "").upper())
     if not code:
         return {"route": "inhouse", "note": "Qikink has no match for this colour"}
-    return await _check({"route": "qikink", "sku": f"{gm.prefix}-{code}-{qikink.sku_size(order.get('size', ''))}", "designs": None}, order)
+    if not (design.get("front") or design.get("back")):
+        return {"route": "inhouse", "note": "This design has no artwork to send"}
+    return await _check({"route": "qikink", "sku": f"{gm.prefix}-{code}-{qikink.sku_size(order.get('size', ''))}", "studio": design}, order)
+
+
+async def studio_designs(o: dict, design: dict) -> list:
+    """Flattens each printed side into one PNG (stored once per order) -> Qikink design entries with new design codes."""
+    import printfile
+
+    files = await printfile.print_files(o, design)
+    if not files:
+        raise RuntimeError("This design has no printable artwork")
+    base = "df" + "".join(ch for ch in o["id"].lower() if ch.isalnum())[:12]
+    mock_src = design.get("mockup") or design.get("thumb")
+    out = []
+    for side, place in (("front", "fr"), ("back", "bk")):
+        f = files.get(side)
+        if not f:
+            continue
+        out.append({"code": f"{base}{place}"[:20], "placement": place, "link": file_link(f["src"]),
+                    "mockup": file_link(mock_src if mock_src and str(mock_src).startswith("/api/files/") else f["src"]),
+                    "width": f["width_in"], "height": f["height_in"]})
+    return out
 
 
 async def _check(p: dict, order: dict) -> dict:
@@ -173,6 +192,8 @@ async def send(o: dict) -> dict:
     if p["route"] != "qikink":
         await db.orders.update_one({"_id": o["_id"]}, {"$set": {"fulfil_route": "inhouse", "fulfil_note": p.get("note", "")}})
         raise RuntimeError(p.get("note") or "This order is printed in-house")
+    if p.get("studio") is not None:
+        p["designs"] = await studio_designs(o, p["studio"])
     if not p.get("designs"):
         raise RuntimeError("No print file for this design yet")
     email, state = await _email_and_state(o)

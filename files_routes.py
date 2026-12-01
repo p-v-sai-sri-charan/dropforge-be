@@ -134,7 +134,7 @@ async def store_file(data: bytes, ct: str, owner_id: str, public: bool, png_only
 
 async def _in_use(src: str) -> bool:
     checks = [
-        (db.orders, ["photo", "design_snapshot.front.src", "design_snapshot.back.src", "design_snapshot.thumb", "design_snapshot.mockup", "design_snapshot.photos",
+        (db.orders, ["print_files.front.src", "print_files.back.src", "photo", "design_snapshot.front.src", "design_snapshot.back.src", "design_snapshot.thumb", "design_snapshot.mockup", "design_snapshot.photos",
                       "design_snapshot.design.front.src", "design_snapshot.design.back.src", "design_snapshot.design.thumb", "design_snapshot.design.mockup",
                       "design_snapshot.front.print_src", "design_snapshot.back.print_src", "design_snapshot.design.front.print_src", "design_snapshot.design.back.print_src"]),
         (db.designs, ["front.src", "back.src", "thumb", "mockup", "front.print_src", "back.print_src"]),
@@ -310,7 +310,8 @@ async def get_file(path: str, user: Optional[dict] = Depends(optional_user), w: 
             {"$or": [{f: src} for f in ("design_snapshot.front.src", "design_snapshot.back.src", "design_snapshot.thumb", "design_snapshot.mockup", "photo",
                                       "design_snapshot.design.front.src", "design_snapshot.design.back.src", "design_snapshot.design.thumb", "design_snapshot.design.mockup",
                                       "design_snapshot.front.print_src", "design_snapshot.back.print_src",
-                                      "design_snapshot.design.front.print_src", "design_snapshot.design.back.print_src")]},
+                                      "design_snapshot.design.front.print_src", "design_snapshot.design.back.print_src",
+                                      "print_files.front.src", "print_files.back.src")]},
             {"_id": 1},
         ))
     if not allowed:

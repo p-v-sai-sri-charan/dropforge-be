@@ -90,6 +90,9 @@ Thumbnails: `/api/files/<path>?w=480` returns a WEBP no wider than 240 / 480 / 9
   `QIKINK_CLIENT_SECRET`, `PUBLIC_API_URL`; `QIKINK_AUTO_SEND=1` sends on payment, otherwise press SEND TO QIKINK.
   Status, courier and tracking link are checked every 30 minutes; cancel in Qikink's dashboard. Design files are
   shared through download links valid for `QIKINK_LINK_HOURS` (default 6). To stop using Qikink, clear the two keys.
+  Studio and creator designs are flattened per side into one transparent 300 DPI PNG of the print area, as large as
+  fits in `PRINT_MAX_WIDTH_IN` x `PRINT_MAX_HEIGHT_IN` (default 14 x 18 in), with the inch size matching the picture's
+  proportions; full-size print files are used where uploaded. The file is kept with the order (admins can download it).
 - **Pincodes.** Area, city and state come from India Post (cached), so the checkout fills them from the pincode.
 - **Invoices.** Numbered per financial year (`DF/26-27/00001`), CGST+SGST inside your state, IGST outside. Prices are
   GST-inclusive; apparel is 5% up to ₹2,500 a piece and 18% above. Confirm HSN codes and rates with your CA.

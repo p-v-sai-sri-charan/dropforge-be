@@ -141,7 +141,7 @@ def test_garment_matching_and_route_switch():
     _order("o-studio2", kind="design", product_id=None, product="tee3d", color="#111111", design_snapshot={"product": "tee3d", "color": "#111111"})
     run(fulfilment.on_paid("o-studio2"))
     o = run(mdb.orders.find_one({"id": "o-studio2"}))
-    assert o["fulfil_route"] == "inhouse" and "print-file" in o["fulfil_note"]  # step 3 not built yet
+    assert o["fulfil_route"] == "inhouse" and "no artwork" in o["fulfil_note"]
     assert c.put("/api/admin/orders/o-studio2/route", json={"route": "qikink"}).status_code == 400
     assert c.put("/api/admin/orders/o-nostock/route", json={"route": "inhouse"}).json()["fulfil_route"] == "inhouse"
 
@@ -158,3 +158,59 @@ def test_qikink_status_words():
     assert qikink.read_status({"status": "Delivered"})["ours"] == "delivered"
     assert qikink.read_status({"status": "RTO Initiated"})["returned"] and qikink.read_status({"status": "Cancelled"})["cancelled"]
     assert qikink.sku_size("2xl") == "XXL"
+
+
+def _png(w, h, color=(200, 30, 30, 255)) -> bytes:
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGBA", (w, h), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_studio_design_flattened_and_sent(monkeypatch):
+    import printfile, files_routes as fr
+
+    stored = []
+
+    async def fake_bytes(src):
+        return _png(1000, 500) if "print" in src else _png(100, 50)
+
+    async def fake_store(data, ct, owner, public, png_only=False, limit=0):
+        stored.append(data)
+        return {"path": f"r2/pf{len(stored)}.png", "url": f"/api/files/r2/pf{len(stored)}.png"}
+
+    monkeypatch.setattr(printfile, "_image_bytes", fake_bytes)
+    monkeypatch.setattr(fr, "store_file", fake_store)
+    printfile.db = mdb
+    svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="40" fill="blue"/></svg>'
+    design = {"product": "tee3d", "color": "#111111", "mockup": "/api/files/r2/mock.png",
+              "front": [{"id": "a", "kind": "image", "src": "/api/files/r2/small.webp", "print_src": "/api/files/r2/print.png", "x": 0.5, "y": 0.4, "scale": 1, "rotation": 15},
+                        {"id": "b", "kind": "text", "src": svg, "x": 0.5, "y": 0.8, "scale": 0.4, "rotation": 0}],
+              "back": [{"id": "c", "kind": "svg", "src": svg, "x": 0.5, "y": 0.5, "scale": 0.5, "rotation": 0}]}
+    _order("9a8b7c6d-1111-2222-3333-444455556666", kind="design", product_id=None, product="tee3d", color="#111111", size="M",
+           design_snapshot=design, print_areas={"front": {"x": 0.3, "y": 0.22, "w": 0.4, "h": 0.36}, "back": {"x": 0.28, "y": 0.18, "w": 0.44, "h": 0.44}})
+    run(mdb.qikink_skus.insert_one({"sku": "MRnHs-Bk-M", "prefix": "MRnHs"}))
+    run(fulfilment.on_paid("9a8b7c6d-1111-2222-3333-444455556666"))
+    assert run(mdb.orders.find_one({"id": "9a8b7c6d-1111-2222-3333-444455556666"}))["fulfil_route"] == "qikink"
+    r = c.post("/api/admin/orders/9a8b7c6d-1111-2222-3333-444455556666/partner").json()
+    assert r["partner"]["status"] == "sent", r
+    ds = sent[-1]["line_items"][0]["designs"]
+    assert [d["placement_sku"] for d in ds] == ["fr", "bk"]
+    fr_ = ds[0]
+    assert fr_["design_code"] == "df9a8b7c6d1111fr" and len(fr_["design_code"]) <= 20
+    assert fr_["design_link"].startswith("https://api.example.in/api/files/r2/pf1.png?pt=") and "mock.png?pt=" in fr_["mockup_link"]
+    w, h = float(fr_["width_inches"]), float(fr_["height_inches"])
+    assert w <= 14 and h <= 18 and abs(w - 14) < 0.01  # as wide as fits
+    from PIL import Image
+    im = Image.open(io.BytesIO(stored[0]))
+    assert im.mode == "RGBA" and abs(im.width / im.height - w / h) < 0.01 and im.width == round(w * 300)  # matches the inch size
+    assert im.getpixel((im.width // 2, int(im.height * 0.4)))[3] == 255 and im.getpixel((5, 5))[3] == 0  # art placed, rest transparent
+    assert round(im.info["dpi"][0]) == 300
+
+
+def test_canvas_fits_tall_areas_in_height():
+    import printfile
+
+    W, H, w_in, h_in = printfile.canvas_size("sleeveless", {"w": 0.4, "h": 0.5})  # tall area
+    assert h_in <= 18.0001 and w_in < 14 and abs(H - h_in * 300) <= 1
