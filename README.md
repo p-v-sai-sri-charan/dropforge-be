@@ -53,6 +53,17 @@ Restore: download a dump from R2, then `docker compose exec -T mongo mongorestor
    `docker compose exec api python scripts/migrate_to_r2.py --dry-run`, then without `--dry-run`.
    After checking the site, `--delete-source` removes the Cloudinary copies; then the Cloudinary variables can go.
 
+**Large print files (admin and approved creators, up to `LARGE_UPLOAD_MAX_MB`, default 60).** The app uploads them
+straight to the private bucket with a one-time link, then the API checks the PNG and makes a light preview for the
+studio; the untouched original is kept as the layer's print file (production sheet: "Download print file").
+Browsers need a CORS rule on the private bucket for this: Cloudflare → R2 → `dropforge-private` → Settings → CORS policy:
+
+```json
+[{ "AllowedOrigins": ["https://dropforge.in", "https://admin.dropforge.in"], "AllowedMethods": ["PUT"], "AllowedHeaders": ["content-type"], "MaxAgeSeconds": 3600 }]
+```
+
+(The phone app doesn't need it.) Abandoned uploads are cleaned up automatically.
+
 Thumbnails: `/api/files/<path>?w=480` returns a WEBP no wider than 240 / 480 / 960 px, made once and kept in R2.
 
 ## Payments, shipping and invoices

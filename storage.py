@@ -67,6 +67,19 @@ def r2_put(b: str, key: str, data: bytes, content_type: str, cache: str = "publi
     client().put_object(Bucket=b, Key=key, Body=data, ContentType=content_type, CacheControl=cache)
 
 
+def presign_put(b: str, key: str, content_type: str, seconds: int = 900) -> str:
+    """One-time URL a browser / phone can PUT a file to directly (the API never carries the bytes)."""
+    return client().generate_presigned_url("put_object", Params={"Bucket": b, "Key": key, "ContentType": content_type}, ExpiresIn=seconds)
+
+
+def r2_size(b: str, key: str) -> Optional[int]:
+    """Size of a stored object, or None if it isn't there."""
+    try:
+        return int(client().head_object(Bucket=b, Key=key)["ContentLength"])
+    except Exception:
+        return None
+
+
 def r2_get(b: str, key: str) -> bytes:
     return client().get_object(Bucket=b, Key=key)["Body"].read()
 

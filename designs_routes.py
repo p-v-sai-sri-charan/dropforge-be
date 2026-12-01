@@ -41,6 +41,7 @@ class LayerM(BaseModel):
     rotation: float
     text: Optional[TextMeta] = None
     badge: Optional[BadgeMeta] = None
+    print_src: Optional[str] = Field(default=None, max_length=300, pattern=r"^/api/files/")  # full-size print file (large uploads)
 
     @field_validator("src")
     @classmethod
