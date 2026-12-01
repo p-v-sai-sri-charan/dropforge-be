@@ -1,7 +1,10 @@
 """Shipping endpoints: pincode lookup + delivery estimate for the checkout, NimbusPost shipment booking for the admin,
 tracking for customers, and NimbusPost's status webhook (with a periodic check as a backup)."""
 import asyncio
+import base64
+import hashlib
 import hmac
+import json
 import logging
 import os
 from datetime import datetime, timedelta, timezone
@@ -34,7 +37,7 @@ async def pincode(pin: str):
 # ---------------------------------------------------------------- admin
 def _ready():
     if not shipping.nimbus_ready():
-        raise HTTPException(503, "NimbusPost isn't set up: add NIMBUSPOST_API_KEY + NIMBUSPOST_API_SECRET (or NIMBUSPOST_EMAIL + NIMBUSPOST_PASSWORD) and NIMBUSPOST_PICKUP_PINCODE (plus NIMBUSPOST_WAREHOUSE_ID or the NIMBUSPOST_PICKUP_* address)")
+        raise HTTPException(503, "NimbusPost isn't set up: add NIMBUSPOST_API_KEY, NIMBUSPOST_API_SECRET, NIMBUSPOST_WAREHOUSE_ID and NIMBUSPOST_PICKUP_PINCODE")
 
 
 async def _order(oid: str) -> dict:
@@ -78,14 +81,34 @@ async def book(oid: str, body: ShipIn, request: Request, x_admin_pin: Optional[s
         raise HTTPException(502, f"NimbusPost: {e}")
     if not s["awb"]:
         raise HTTPException(502, "NimbusPost didn't return an AWB number")
-    fields = {"np_awb": s["awb"], "np_shipment_id": s["shipment_id"], "np_label": s["label"], "np_status": "booked",
+    fields = {"np_awb": s["awb"], "np_order_id": s["order_id"], "np_order_number": s["order_number"], "np_label": s["label"], "np_status": "booked",
               "courier": s["courier"], "tracking_number": s["awb"], "np_booked_at": datetime.now(timezone.utc).isoformat()}
-    if os.environ.get("TRACKING_URL"):  # e.g. https://dropforge.shiprocket.co/tracking/{awb} or your NimbusPost branded page
+    if s["edd"]:
+        fields["np_edd"] = s["edd"]
+    if os.environ.get("TRACKING_URL"):  # your own branded tracking page, e.g. https://track.dropforge.in/{awb}
         fields["tracking_url"] = os.environ["TRACKING_URL"].replace("{awb}", s["awb"])
-    await db.orders.update_one({"id": oid}, {"$set": fields})
+    elif s["tracking_url"]:
+        fields["tracking_url"] = s["tracking_url"]
+    await db.orders.update_one({"id": oid}, {"$set": fields, "$inc": {"np_attempts": 1}})
     from orders_routes import _public
 
     return _public(await db.orders.find_one({"id": oid}))
+
+
+@router.get("/admin/orders/{oid}/label")
+async def label(oid: str, request: Request, x_admin_pin: Optional[str] = Header(None)):
+    """A fresh link to the shipping label PDF (NimbusPost's label links expire)."""
+    check_pin(x_admin_pin, client_ip(request))
+    _ready()
+    o = await _order(oid)
+    if not o.get("np_awb"):
+        raise HTTPException(404, "No shipment booked for this order")
+    try:
+        return {"url": await shipping.label_url(o)}
+    except RuntimeError as e:
+        if o.get("np_label"):
+            return {"url": o["np_label"]}
+        raise HTTPException(502, f"NimbusPost: {e}")
 
 
 @router.post("/admin/orders/{oid}/ship/cancel")
@@ -101,7 +124,8 @@ async def cancel_booking(oid: str, request: Request, x_admin_pin: Optional[str] 
         await shipping.cancel(o["np_awb"])
     except RuntimeError as e:
         raise HTTPException(502, f"NimbusPost: {e}")
-    await db.orders.update_one({"id": oid}, {"$unset": {"np_awb": "", "np_shipment_id": "", "np_label": "", "np_status": "", "tracking_number": "", "tracking_url": "", "courier": ""}})
+    await db.orders.update_one({"id": oid}, {"$unset": {"np_awb": "", "np_order_id": "", "np_order_number": "", "np_label": "", "np_status": "", "np_edd": "",
+                                                        "tracking_number": "", "tracking_url": "", "courier": ""}})
     from orders_routes import _public
 
     return _public(await db.orders.find_one({"id": oid}))
@@ -131,19 +155,66 @@ async def apply_update(o: dict, np_status: str, edd: Optional[str] = None, histo
     return None
 
 
+def _signed_ok(headers, raw: bytes) -> bool:
+    """NimbusPost signs each delivery with the subscription secret: x-nimbus-signature = "sha256=" + hex HMAC-SHA256 of the
+    raw body (Legacy format: X-Hmac-SHA256 = base64 of the same HMAC)."""
+    secret = os.environ.get("NIMBUSPOST_WEBHOOK_SECRET", "").strip()
+    if not secret:
+        return False
+    mac = hmac.new(secret.encode(), raw, hashlib.sha256)
+    sig = (headers.get("x-nimbus-signature") or "").strip()
+    if sig:
+        return hmac.compare_digest(sig.lower(), "sha256=" + mac.hexdigest())
+    legacy = (headers.get("x-hmac-sha256") or "").strip()
+    return bool(legacy) and hmac.compare_digest(legacy, base64.b64encode(mac.digest()).decode())
+
+
 @router.post("/webhooks/nimbuspost")
 async def nimbus_webhook(request: Request, key: str = Query("")):
-    """NimbusPost -> Settings -> Webhooks: https://<api>/api/webhooks/nimbuspost?key=<NIMBUSPOST_WEBHOOK_KEY>"""
-    secret = os.environ.get("NIMBUSPOST_WEBHOOK_KEY", "")
-    if not secret or not hmac.compare_digest(key, secret):
-        raise HTTPException(403, "Bad key")
-    p = await request.json()
+    """NimbusPost -> Settings -> Webhooks (format v2, events tracking.updated + order.updated):
+    https://<api>/api/webhooks/nimbuspost, with the subscription secret in NIMBUSPOST_WEBHOOK_SECRET.
+    (Without a secret, ?key=<NIMBUSPOST_WEBHOOK_KEY> on the URL is accepted instead.)"""
+    raw = await request.body()
+    old_key = os.environ.get("NIMBUSPOST_WEBHOOK_KEY", "")
+    if not (_signed_ok(request.headers, raw) or (old_key and key and hmac.compare_digest(key, old_key))):
+        raise HTTPException(401, "Bad signature")
+    try:
+        p = json.loads(raw or b"{}")
+    except ValueError:
+        raise HTTPException(400, "Not JSON")
+    if not isinstance(p, dict):
+        return {"ok": True, "result": "ignored"}
+    delivery = (request.headers.get("x-nimbus-delivery") or "").strip()[:100]
+    if delivery.startswith("test_"):
+        return {"ok": True, "result": "test received"}
+    if not delivery:  # Legacy format: no delivery ID, so dedupe on AWB + time + status
+        delivery = "|".join(str(p.get(k) or "") for k in ("awb_number", "event_time", "status_code", "status"))
+    if await db.np_deliveries.find_one({"_id": delivery}):
+        return {"ok": True, "result": "duplicate"}
+
     awb = str(p.get("awb_number") or p.get("awb") or "").strip()
     o = await db.orders.find_one({"np_awb": awb}) if awb else None
+    if not o:  # order.updated, or a courier reassigned from the NimbusPost panel: match on our order number
+        num, nid = str(p.get("order_number") or "").strip(), str(p.get("order_id") or "").strip()
+        q = [x for x in ({"np_order_number": num} if num else None, {"np_order_id": nid} if nid else None) if x]
+        o = await db.orders.find_one({"$or": q}) if q else None
+        if o and awb and awb != o.get("np_awb"):
+            new = {"np_awb": awb, "tracking_number": awb}
+            if p.get("courier_name"):
+                new["courier"] = p["courier_name"]
+            await db.orders.update_one({"_id": o["_id"]}, {"$set": new})
+            o = {**o, **new}
     if not o:
-        return {"ok": True, "result": "unknown awb"}
-    hist = p.get("history") if isinstance(p.get("history"), list) else None
-    moved = await apply_update(o, str(p.get("status") or ""), shipping._date(p.get("edd")), hist, p.get("rto_awb"))
+        return {"ok": True, "result": "unknown order"}
+    status = str(p.get("status") or "").strip()
+    moved = None
+    if status:
+        event = {"status": p.get("message") or status, "location": p.get("location") or None, "at": p.get("event_time") or None}
+        hist = [event] + [h for h in (o.get("np_history") or []) if h != event]
+        moved = await apply_update(o, status, shipping._date(p.get("edd")), hist, p.get("rto_awb") or None)
+    elif p.get("edd"):
+        await db.orders.update_one({"_id": o["_id"]}, {"$set": {"np_edd": shipping._date(p["edd"])}})
+    await db.np_deliveries.update_one({"_id": delivery}, {"$set": {"at": datetime.now(timezone.utc)}}, upsert=True)
     return {"ok": True, "result": moved or "recorded"}
 
 
@@ -201,3 +272,5 @@ async def ensure_indexes():
     await db.edd_cache.create_index("pincode", unique=True)
     await db.edd_cache.create_index("at", expireAfterSeconds=24 * 3600)
     await db.orders.create_index("np_awb", sparse=True)
+    await db.orders.create_index("np_order_number", sparse=True)
+    await db.np_deliveries.create_index("at", expireAfterSeconds=10 * 24 * 3600)  # NimbusPost retries for up to 7 days

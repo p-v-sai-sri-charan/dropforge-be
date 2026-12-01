@@ -1,5 +1,4 @@
-"""NimbusPost credentials: API key + secret (or email + password) log in for a token; if NimbusPost refuses that
-login but an API key is set, calls fall back to the NP-API-KEY header."""
+"""NimbusPost API v2: every call carries x-api-key + x-api-secret; errors come back as readable messages."""
 import asyncio
 import os
 import types
@@ -18,7 +17,7 @@ class Resp:
         return self._b
 
 
-def fake_http(login_ok: bool, seen: list):
+def fake_http(seen: list, status=200, body=None):
     class Http:
         def __init__(self, *a, **k):
             pass
@@ -29,62 +28,70 @@ def fake_http(login_ok: bool, seen: list):
         async def __aexit__(self, *a):
             return False
 
-        async def post(self, url, json=None):
-            seen.append(("login", json))
-            return Resp(200, {"status": True, "data": "TOKEN"} if login_ok else {"status": False, "message": "Invalid credentials"})
-
         async def request(self, method, url, json=None, headers=None):
-            seen.append(("call", headers))
-            ok = headers.get("Authorization") == "Bearer TOKEN" or headers.get("NP-API-KEY") == "KEY1"
-            return Resp(200 if ok else 401, {"status": ok, "data": {"ok": 1}, "message": "Unauthorized"})
+            seen.append((method, url, headers, json))
+            return Resp(status, body if body is not None else {"data": {"ok": 1}})
 
     return types.SimpleNamespace(AsyncClient=Http)
 
 
-def _env(**kw):
-    for k in ("NIMBUSPOST_EMAIL", "NIMBUSPOST_PASSWORD", "NIMBUSPOST_API_KEY", "NIMBUSPOST_API_SECRET"):
-        os.environ.pop(k, None)
-    os.environ.update(NIMBUSPOST_PICKUP_PINCODE="500081", **kw)
-    shipping._token.update(value=None, at=0.0)
-    shipping._mode["value"] = None
+def _env(monkeypatch, **kw):
+    for k in ("NIMBUSPOST_API_KEY", "NIMBUSPOST_API_SECRET", "NIMBUSPOST_API_URL", "NIMBUSPOST_WAREHOUSE_ID"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("NIMBUSPOST_PICKUP_PINCODE", "500081")
+    for k, v in kw.items():
+        monkeypatch.setenv(k, v)
 
 
-def test_api_key_and_secret_log_in(monkeypatch):
-    _env(NIMBUSPOST_API_KEY="api@user.in", NIMBUSPOST_API_SECRET="s3cret")
+def test_key_and_secret_headers_on_v2(monkeypatch):
+    _env(monkeypatch, NIMBUSPOST_API_KEY="npk_abc", NIMBUSPOST_API_SECRET="s3cret")
     seen = []
-    monkeypatch.setattr(shipping, "httpx", fake_http(True, seen))
+    monkeypatch.setattr(shipping, "httpx", fake_http(seen))
     assert shipping.nimbus_ready()
-    assert run(np_call("GET", "x"))["status"]
-    assert seen[0] == ("login", {"email": "api@user.in", "password": "s3cret"})
-    assert seen[1][1]["Authorization"] == "Bearer TOKEN"
+    assert run(np_call("POST", "orders", {"a": 1}))["data"]["ok"] == 1
+    method, url, headers, _ = seen[0]
+    assert url == "https://api-v2.nimbuspost.com/v2/orders"
+    assert headers["x-api-key"] == "npk_abc" and headers["x-api-secret"] == "s3cret" and "Authorization" not in headers
 
 
-def test_falls_back_to_api_key_header(monkeypatch):
-    _env(NIMBUSPOST_API_KEY="KEY1", NIMBUSPOST_API_SECRET="s3cret")
-    seen = []
-    monkeypatch.setattr(shipping, "httpx", fake_http(False, seen))
-    assert run(np_call("GET", "x"))["status"]
-    assert seen[-1][1]["NP-API-KEY"] == "KEY1"
-    seen.clear()
-    run(np_call("GET", "y"))  # remembered: no more login attempts
-    assert [s[0] for s in seen] == ["call"]
+def test_errors_are_readable(monkeypatch):
+    _env(monkeypatch, NIMBUSPOST_API_KEY="npk_abc", NIMBUSPOST_API_SECRET="bad")
+    monkeypatch.setattr(shipping, "httpx", fake_http([], 401, {}))
+    try:
+        run(np_call("GET", "couriers"))
+        raise AssertionError("should fail")
+    except RuntimeError as e:
+        assert "refused" in str(e)
+    monkeypatch.setattr(shipping, "httpx", fake_http([], 422, {"message": "Validation failed", "errors": [{"field": "warehouse_id", "message": "not found"}]}))
+    try:
+        run(np_call("POST", "shipments", {}))
+        raise AssertionError("should fail")
+    except RuntimeError as e:
+        assert "warehouse_id: not found" in str(e)
 
 
-def test_email_password_still_work(monkeypatch):
-    _env(NIMBUSPOST_EMAIL="a@b.in", NIMBUSPOST_PASSWORD="pw")
-    seen = []
-    monkeypatch.setattr(shipping, "httpx", fake_http(True, seen))
-    assert run(np_call("GET", "x"))["status"] and seen[0][1]["email"] == "a@b.in"
-
-
-def test_not_ready_without_credentials():
-    _env()
+def test_not_ready_without_key_and_secret(monkeypatch):
+    _env(monkeypatch, NIMBUSPOST_API_KEY="npk_abc")
     assert not shipping.nimbus_ready()
 
 
-def test_warehouse_id_replaces_pickup_address(monkeypatch):
-    monkeypatch.setenv("NIMBUSPOST_WAREHOUSE_ID", "12345")
-    assert shipping._pickup_fields() == {"warehouse_id": "12345"}
-    monkeypatch.delenv("NIMBUSPOST_WAREHOUSE_ID")
-    monkeypatch.setenv("NIMBUSPOST_PICKUP_PINCODE", "500081")
-    assert shipping._pickup_fields()["pickup"]["pincode"] == "500081"
+def test_booking_needs_warehouse(monkeypatch):
+    _env(monkeypatch, NIMBUSPOST_API_KEY="npk_abc", NIMBUSPOST_API_SECRET="s")
+    try:
+        run(shipping.book_shipment({"id": "x", "amount": 100}))
+        raise AssertionError("should fail")
+    except RuntimeError as e:
+        assert "NIMBUSPOST_WAREHOUSE_ID" in str(e)
+
+
+def test_state_abbreviations(monkeypatch):
+    assert shipping.state_abbr("Karnataka") == "KA" and shipping.state_abbr("NCT of Delhi") == "DL" and shipping.state_abbr("Orissa") == "OD"
+    monkeypatch.setenv("NIMBUSPOST_STATE_TG", "TS")
+    assert shipping.state_abbr("Telangana") == "TS"
+    assert shipping.state_code("Karnataka") == "29"  # GST codes unchanged
+
+
+def test_order_number_changes_after_cancel():
+    o = {"id": "3f2a9c1e-7b4d-4e8f-9a0b-1c2d3e4f5a6b"}
+    assert shipping.order_number(o) == "3F2A9C1E7B4D4E8F"
+    assert shipping.order_number({**o, "np_attempts": 1}) == "3F2A9C1E7B4D4E8F-2"

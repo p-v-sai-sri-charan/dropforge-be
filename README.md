@@ -72,13 +72,16 @@ Thumbnails: `/api/files/<path>?w=480` returns a WEBP no wider than 240 / 480 / 9
   events `order.paid`, `payment.captured`, `refund.processed`, `refund.failed`, and a secret (also in `RAZORPAY_WEBHOOK_SECRET`).
   A checker also asks Razorpay every 5 minutes about orders still "awaiting payment", so a paid order is never lost.
 - **Refunds.** Cancelled orders with a refund due get a REFUND button in the admin orders page (full amount, via Razorpay).
-- **NimbusPost.** Fill `NIMBUSPOST_API_KEY` / `NIMBUSPOST_API_SECRET` (NimbusPost → Settings → API; older accounts show an API
-  user email + password instead: use `NIMBUSPOST_EMAIL` / `NIMBUSPOST_PASSWORD`), `NIMBUSPOST_WAREHOUSE_ID` (your pickup
-  warehouse in NimbusPost) and `NIMBUSPOST_PICKUP_PINCODE` (or the full `NIMBUSPOST_PICKUP_*` address instead of the ID). Checkout then shows
-  "Arrives by …" (fastest courier + `PRINT_DAYS` working days) and blocks pincodes no courier serves. In admin orders,
-  BOOK COURIER lists couriers by price, books one, and gives the AWB and label. Add the webhook
-  `https://<api>/api/webhooks/nimbuspost?key=<NIMBUSPOST_WEBHOOK_KEY>`; the order moves to shipped / delivered by itself
-  (customers get SMS / push / email). Tracking is also re-checked every 2 hours in case a webhook is missed.
+- **NimbusPost (API v2).** Fill `NIMBUSPOST_API_KEY` / `NIMBUSPOST_API_SECRET` (NimbusPost → Settings → API),
+  `NIMBUSPOST_WAREHOUSE_ID` (your pickup warehouse in NimbusPost) and `NIMBUSPOST_PICKUP_PINCODE` (that warehouse's pincode).
+  Checkout then shows "Arrives by …" (fastest courier + `PRINT_DAYS` working days) and blocks pincodes no courier serves.
+  In admin orders, BOOK COURIER lists couriers by price and books one (`POST /v2/shipments`: the order and the AWB in one
+  call); SHIPPING LABEL fetches a fresh label link each time (NimbusPost's links expire). Webhook: create a v2 subscription
+  for `tracking.updated` and `order.updated` with URL `https://<api>/api/webhooks/nimbuspost` and put its secret in
+  `NIMBUSPOST_WEBHOOK_SECRET` (deliveries are checked against the `x-nimbus-signature` HMAC; retries are skipped by
+  `x-nimbus-delivery`). The order moves to shipped / delivered by itself (customers get SMS / push / email); tracking is
+  also re-checked every 2 hours in case a webhook is missed. States go to NimbusPost as 2-letter codes (`KA`, `TG`…);
+  override one with e.g. `NIMBUSPOST_STATE_TG=TS` if NimbusPost rejects it.
 - **Pincodes.** Area, city and state come from India Post (cached), so the checkout fills them from the pincode.
 - **Invoices.** Numbered per financial year (`DF/26-27/00001`), CGST+SGST inside your state, IGST outside. Prices are
   GST-inclusive; apparel is 5% up to ₹2,500 a piece and 18% above. Confirm HSN codes and rates with your CA.

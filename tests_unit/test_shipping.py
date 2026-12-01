@@ -1,4 +1,4 @@
-import asyncio, os
+import asyncio, base64, hashlib, hmac, json, os
 from datetime import datetime, timedelta, timezone
 from mongomock_motor import AsyncMongoMockClient
 import core
@@ -8,7 +8,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
-told, calls = [], []
+told, calls, sent = [], [], []
 
 
 class FakeResp:
@@ -32,16 +32,27 @@ class FakeHTTP:
 
 async def fake_np(method, path, payload=None):
     calls.append((method, path))
-    if path == "courier/serviceability":
-        in3 = (datetime.now(timezone(timedelta(hours=5, minutes=30))).date() + timedelta(days=3)).isoformat()
-        return {"status": True, "data": [{"id": "1", "name": "Delhivery", "total_charges": 70, "edd": in3}, {"id": "2", "name": "Xpressbees", "total_charges": 55, "edd": None}]}
+    if path == "serviceability":
+        assert payload["pickupPincode"] == 110001 and payload["packages"][0]["weight"] == 400 and payload["orderValuePaise"] == 99900
+        return {"data": {"available": [{"courierId": "1", "courierName": "Delhivery", "price": {"total": 70}, "deliveryDays": 3},
+                                       {"courierId": "2", "courierName": "Xpressbees", "price": 55}],
+                         "excluded": [{"courierId": "9", "reason": "weight"}]}}
     if path == "shipments":
-        assert payload["consignee"]["state"] == "Telangana" and payload["pickup"]["pincode"] == "110001" and payload["payment_type"] == "prepaid"
-        return {"status": True, "data": {"awb_number": "AWB123", "courier_name": "Xpressbees", "courier_id": "2", "label": "https://x/label.pdf", "shipment_id": "99"}}
-    if path.startswith("shipments/track/"):
-        return {"status": True, "data": {"status": "In Transit", "edd": "2026-12-05", "history": [{"status": "Picked up", "location": "Delhi", "event_time": "2026-12-01 10:00"}]}}
+        sent.append(payload)
+        a = payload["shipping_address"]
+        assert a["state"] == "TG" and a["pincode"] == 500032 and a["phone"] == 9800000000 and a["country"] == "India"
+        assert payload["warehouse_id"] == "WH-1" and payload["payment_mode"] == "prepaid" and payload["order_collectable_amount"] == 0
+        assert payload["package"]["weight"] == 0.3 and payload["items"][0]["hsn"] == "6109"
+        return {"data": {"order": {"order_id": "NP-77", "order_number": payload["order_number"]},
+                         "booking": {"awb": "AWB123", "courier": {"id": "2", "name": "Xpressbees"}, "edd": "2026-12-05", "tracking_url": "https://t/AWB123"}}}
+    if path.startswith("tracking/"):
+        return {"data": {"latest": {"shipStatus": "In Transit", "statusCode": "IT"},
+                         "scans": [{"status": "Picked up", "location": "Delhi", "event_time": "2026-12-01 10:00:00"}]}}
     if path == "shipments/cancel":
-        return {"status": True}
+        assert payload == {"awbs": ["AWB7"]}
+        return {"data": [{"awb": "AWB7", "status": "cancelled"}]}
+    if path == "shipments/labels":
+        return {"data": {"url": "https://x/label.pdf", "expiresAt": "2026-12-01T12:00:00Z"}}
     raise AssertionError(path)
 
 
@@ -52,7 +63,9 @@ def _this_modules_db():
         m.db = mdb
     shipping.httpx = __import__("types").SimpleNamespace(AsyncClient=FakeHTTP)  # only the shipping module
     shipping.np_call = fake_np
-    os.environ.update(NIMBUSPOST_EMAIL="a@b.in", NIMBUSPOST_PASSWORD="x", NIMBUSPOST_PICKUP_PINCODE="110001", NIMBUSPOST_WEBHOOK_KEY="hook123", PRINT_DAYS="2")
+    os.environ.update(NIMBUSPOST_API_KEY="npk_1", NIMBUSPOST_API_SECRET="sec", NIMBUSPOST_WAREHOUSE_ID="WH-1", NIMBUSPOST_PICKUP_PINCODE="110001",
+                      NIMBUSPOST_WEBHOOK_SECRET="whsec_123456789012", PRINT_DAYS="2")
+    os.environ.pop("GSTIN", None)
     shipping_routes.check_pin = lambda *a: None
     orders_routes.send_sms = lambda to, text: False
 
@@ -67,6 +80,14 @@ def _this_modules_db():
 
 app = FastAPI(); app.include_router(shipping_routes.router); c = TestClient(app)
 run = lambda co: asyncio.new_event_loop().run_until_complete(co)
+
+
+def hook(payload, delivery="", sig=None):
+    raw = json.dumps(payload).encode()
+    h = {"x-nimbus-signature": sig or "sha256=" + hmac.new(b"whsec_123456789012", raw, hashlib.sha256).hexdigest(), "content-type": "application/json"}
+    if delivery:
+        h["x-nimbus-delivery"] = delivery
+    return c.post("/api/webhooks/nimbuspost", content=raw, headers=h)
 
 
 def test_pincode_autofill_and_estimate_cached():
@@ -86,15 +107,41 @@ def test_book_track_webhook_and_cancel():
                                "shipping": {"name": "Ravi", "phone": "+91 98000 00000", "line1": "1 Road", "line2": "Gachibowli", "city": "Hyderabad", "postal": "500032", "country": "India"}}))
     r = c.post("/api/admin/orders/o1/ship", json={}).json()
     assert r["np_awb"] == "AWB123" and r["tracking_number"] == "AWB123" and r["courier"] == "Xpressbees" and r["status"] == "printed"
-    assert c.post("/api/admin/orders/o1/ship", json={}).status_code == 409  # not twice
-    # webhook: wrong key refused, then "picked up / in transit" -> shipped and customer told
-    assert c.post("/api/webhooks/nimbuspost?key=nope", json={"awb_number": "AWB123", "status": "in transit"}).status_code == 403
-    assert c.post("/api/webhooks/nimbuspost?key=hook123", json={"awb_number": "AWB123", "status": "In Transit", "edd": "2026-12-05"}).json()["result"] == "shipped"
     o = run(mdb.orders.find_one({"id": "o1"}))
-    assert o["status"] == "shipped" and o["np_edd"] == "2026-12-05" and "Your order has shipped" in told
+    assert o["np_order_id"] == "NP-77" and o["np_edd"] == "2026-12-05" and o["tracking_url"] == "https://t/AWB123" and o["np_attempts"] == 1
+    assert c.post("/api/admin/orders/o1/ship", json={}).status_code == 409  # not twice
+    assert c.get("/api/admin/orders/o1/label").json()["url"] == "https://x/label.pdf"
+    # webhook: unsigned / wrongly signed refused, then "in transit" -> shipped and customer told
+    ev = {"awb_number": "AWB123", "status": "In Transit", "status_code": "IT", "edd": "2026-12-06 18:00:00", "event_time": "2026-12-02 09:00:00", "location": "Hyderabad"}
+    assert hook(ev, sig="sha256=00").status_code == 401
+    assert c.post("/api/webhooks/nimbuspost", content=json.dumps(ev)).status_code == 401
+    assert hook(ev, delivery="d1").json()["result"] == "shipped"
+    assert hook(ev, delivery="d1").json()["result"] == "duplicate"  # NimbusPost retry
+    o = run(mdb.orders.find_one({"id": "o1"}))
+    assert o["status"] == "shipped" and o["np_edd"] == "2026-12-06" and "Your order has shipped" in told and o["np_history"][0]["location"] == "Hyderabad"
     assert c.post("/api/admin/orders/o1/ship/cancel").status_code == 400  # courier already has it
-    assert c.post("/api/webhooks/nimbuspost?key=hook123", json={"awb_number": "AWB123", "status": "Delivered"}).json()["result"] == "delivered"
+    assert hook({"awb_number": "AWB123", "status": "Delivered"}, delivery="d2").json()["result"] == "delivered"
     assert run(mdb.orders.find_one({"id": "o1"}))["status"] == "delivered"
+    assert hook({}, delivery="test_sub1").json()["result"] == "test received"
+
+
+def test_order_updated_with_new_awb_matches_on_order_number():
+    run(mdb.orders.insert_one({"id": "o9", "user_id": "u9", "status": "printed", "np_awb": "OLD1", "np_order_number": "O9NUMBER", "design_name": "Tee", "size": "L", "qty": 1}))
+    hook({"order_number": "O9NUMBER", "awb_number": "NEW2", "courier_name": "Bluedart", "status": ""}, delivery="d9")
+    o = run(mdb.orders.find_one({"id": "o9"}))
+    assert o["np_awb"] == "NEW2" and o["tracking_number"] == "NEW2" and o["courier"] == "Bluedart"
+
+
+def test_legacy_signature_accepted():
+    run(mdb.orders.insert_one({"id": "o8", "user_id": "u8", "status": "printed", "np_awb": "AWB8", "design_name": "Tee", "size": "L", "qty": 1}))
+    raw = json.dumps({"awb_number": "AWB8", "status": "Picked Up", "event_time": "2026-12-01 10:00:00"}).encode()
+    sig = base64.b64encode(hmac.new(b"whsec_123456789012", raw, hashlib.sha256).digest()).decode()
+    assert c.post("/api/webhooks/nimbuspost", content=raw, headers={"X-Hmac-SHA256": sig}).json()["result"] == "shipped"
+
+
+def test_rates_parse_v2_answer():
+    r = run(shipping.courier_rates("500032", "catalog", 1, 999))
+    assert [x["name"] for x in r] == ["Xpressbees", "Delhivery"] and r[1]["total"] == 70 and r[1]["edd"]
 
 
 def test_backup_sync_moves_order_when_webhook_missed():
