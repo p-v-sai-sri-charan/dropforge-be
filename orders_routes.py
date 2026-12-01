@@ -133,7 +133,16 @@ def cancel_policy(o: dict) -> str:
         return "custom"
     if o.get("creator_id"):
         return "creator"
+    if (o.get("partner") or {}).get("status") == "sent":  # already with the print partner
+        return "processed"
     return "allowed" if o["status"] in ("created", "paid") else "processed"
+
+
+INTERNAL = ("partner", "fulfil_route", "fulfil_note", "np_label")  # print-partner / courier details only admins see
+
+
+def _customer(o: dict) -> dict:
+    return {k: v for k, v in _public(o).items() if k not in INTERNAL}
 
 
 def _public(o: dict) -> dict:
@@ -246,7 +255,7 @@ async def verify_order(body: VerifyIn, user: dict = Depends(current_user)):
         raise HTTPException(400, "Payment could not be verified")
     await fulfil_paid(saved, body.razorpay_payment_id, {"signature": body.razorpay_signature}, source="checkout")
     doc = await db.orders.find_one({"_id": saved["_id"]})
-    return _public(doc)
+    return _customer(doc)
 
 
 async def fulfil_paid(saved: dict, payment_id: str, extra: Optional[dict] = None, source: str = "checkout") -> bool:
@@ -434,14 +443,14 @@ async def cancel_my_order(oid: str, user: dict = Depends(current_user)):
         raise HTTPException(400, "This order hasn't been paid, so there is nothing to cancel")
     now = datetime.now(timezone.utc).isoformat()
     r = await db.orders.update_one(
-        {"_id": o["_id"], "status": "paid"},  # only while still unprocessed
+        {"_id": o["_id"], "status": "paid", "partner.status": {"$nin": ["sent", "sending"]}},  # only while still unprocessed
         {"$set": {"status": "cancelled", "refund_due": True, "cancelled_by": "customer"}, "$push": {"history": {"status": "cancelled", "at": now}}},
     )
     if not r.modified_count:
         raise HTTPException(400, CANCEL_MESSAGES["processed"])
     if o.get("product_id") and not o.get("stock_issue"):
         await db.catalog_products.update_one({"id": o["product_id"]}, {"$inc": {f"stock.{o['size']}": o["qty"]}})
-    return _public(await db.orders.find_one({"_id": o["_id"]}))
+    return _customer(await db.orders.find_one({"_id": o["_id"]}))
 
 
 @router.post("/admin/orders/{oid}/refunded")
@@ -460,7 +469,7 @@ async def mark_refunded(oid: str, request: Request, x_admin_pin: Optional[str] =
 @router.get("/orders")
 async def my_orders(user: dict = Depends(current_user)):
     docs = await db.orders.find({"user_id": user["id"]}).sort("created_at", -1).to_list(200)
-    return [_public(d) for d in docs]
+    return [_customer(d) for d in docs]
 
 
 ADMIN_TABS = {

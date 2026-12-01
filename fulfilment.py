@@ -182,6 +182,11 @@ async def send(o: dict) -> dict:
     number = qikink.order_number(o["id"], attempt)
     payload = qikink.build_order(o, number, p["sku"], p["designs"], email, state)
     now = datetime.now(timezone.utc).isoformat()
+    # claim it first: a customer cancelling, or a second click, can't race the send
+    claimed = await db.orders.update_one({"_id": o["_id"], "status": {"$in": ["paid", "printed"]}, "partner.status": {"$nin": ["sent", "sending"]}},
+                                         {"$set": {"partner.status": "sending", "partner.tried_at": now}})
+    if not claimed.modified_count:
+        raise RuntimeError("This order changed meanwhile (cancelled, or already being sent)")
     try:
         qid = await qikink.create_order(payload)
     except RuntimeError as e:
