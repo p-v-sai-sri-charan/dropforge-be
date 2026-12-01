@@ -22,6 +22,7 @@ twilio==9.12.0
 phonenumbers==9.0.44  # validates sign-in numbers before sending an SMS
 requests==2.34.2
 fonttools==4.68.0
+openpyxl==3.1.5  # reads Qikink's SKU sheet (Excel)
 httpx>=0.27
 cryptography>=43
 sentry-sdk[fastapi]==2.77.0  # error monitoring, only active when SENTRY_DSN is set

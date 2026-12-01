@@ -1,4 +1,5 @@
 """Orders + Razorpay Standard Checkout (server-side pricing, signature verification)."""
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -278,6 +279,9 @@ async def fulfil_paid(saved: dict, payment_id: str, extra: Optional[dict] = None
                 "currency": saved["currency"], "pct": pct, "amount": int(round(saved["amount"] * pct / 100)), "status": "pending", "created_at": now,
             })
         await notify_user(saved["user_id"], "Order confirmed", f"We got your order for {saved['design_name']}. We'll let you know when it ships.", {"url": "/orders"})
+        import fulfilment
+
+        asyncio.create_task(fulfilment.on_paid(saved["id"]))  # in-house or print partner (sent at once if auto-send is on)
         await email_order({**saved, "status": "paid"}, "paid", attachments=await _invoice_attachment(saved))
     return bool(r.modified_count)
 

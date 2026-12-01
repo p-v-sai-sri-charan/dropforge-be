@@ -82,6 +82,14 @@ Thumbnails: `/api/files/<path>?w=480` returns a WEBP no wider than 240 / 480 / 9
   `x-nimbus-delivery`). The order moves to shipped / delivered by itself (customers get SMS / push / email); tracking is
   also re-checked every 2 hours in case a webhook is missed. States go to NimbusPost as 2-letter codes (`KA`, `TG`…);
   override one with e.g. `NIMBUSPOST_STATE_TG=TS` if NimbusPost rejects it.
+- **Print partner (Qikink).** Each paid order is printed either in-house (production sheet + NimbusPost, as before) or
+  by Qikink. Admin → Print partner: upload Qikink's SKU sheet (dashboard → SKU Descriptions, Excel), choose per garment
+  "In-house" or "Qikink" and match our colours to Qikink's colour codes. Shop products can be set to Qikink with the
+  Qikink garment, colour and design code. Anything Qikink can't make (colour/size not in the sheet, outside India,
+  missing design code) goes in-house automatically, with the reason on the order. Set `QIKINK_CLIENT_ID`,
+  `QIKINK_CLIENT_SECRET`, `PUBLIC_API_URL`; `QIKINK_AUTO_SEND=1` sends on payment, otherwise press SEND TO QIKINK.
+  Status, courier and tracking link are checked every 30 minutes; cancel in Qikink's dashboard. Design files are
+  shared through download links valid for `QIKINK_LINK_HOURS` (default 6). To stop using Qikink, clear the two keys.
 - **Pincodes.** Area, city and state come from India Post (cached), so the checkout fills them from the pincode.
 - **Invoices.** Numbered per financial year (`DF/26-27/00001`), CGST+SGST inside your state, IGST outside. Prices are
   GST-inclusive; apparel is 5% up to ₹2,500 a piece and 18% above. Confirm HSN codes and rates with your CA.

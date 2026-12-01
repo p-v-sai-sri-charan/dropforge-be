@@ -36,6 +36,16 @@ def make_media_token(user_id: str, version: int = 0) -> str:
     return jwt.encode({"sub": user_id, "v": version, "scope": "media", "exp": int(time.time()) + MEDIA_HOURS * 3600}, JWT_SECRET, algorithm="HS256")
 
 
+def make_partner_link(path: str, hours: float) -> str:
+    """Token for one file, for a print partner to download it (e.g. a design for Qikink). Read-only, that file only."""
+    return jwt.encode({"scope": "partner", "path": path, "exp": int(time.time() + hours * 3600)}, JWT_SECRET, algorithm="HS256")
+
+
+def partner_link_ok(token: Optional[str], path: str) -> bool:
+    c = _claims(token or "")
+    return bool(c) and c.get("scope") == "partner" and c.get("path") == path
+
+
 def _claims(token: str) -> Optional[dict]:
     if not token:
         return None
@@ -48,7 +58,7 @@ def _claims(token: str) -> Optional[dict]:
 def _decode(token: str) -> Optional[str]:
     """User id of a session token (media tokens are refused here: they only work as ?token= on file links)."""
     c = _claims(token)
-    return c.get("sub") if c and c.get("scope") != "media" else None
+    return c.get("sub") if c and c.get("scope") not in ("media", "partner") else None
 
 
 async def current_user(request: Request, authorization: Optional[str] = Header(None), token: Optional[str] = Query(None)) -> dict:
@@ -68,7 +78,7 @@ async def optional_user(request: Request, authorization: Optional[str] = Header(
     if not header and not _link_path(request.url.path):
         token = None  # ?token= only works on file / invoice links
     c = _claims(header or (token or ""))
-    if not c or (header and c.get("scope") == "media"):  # a media token is never a session
+    if not c or c.get("scope") == "partner" or (header and c.get("scope") == "media"):  # a media token is never a session
         return None
     user = await db.users.find_one({"id": c.get("sub")}, {"_id": 0})
     if user and int(c.get("v", 0)) != int(user.get("token_v", 0)):  # signed out everywhere since this token was made

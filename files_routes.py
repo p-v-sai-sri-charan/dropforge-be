@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 import storage
-from core import check_pin, client_ip, current_user, db, is_admin_phone, optional_user
+from core import check_pin, client_ip, current_user, db, is_admin_phone, optional_user, partner_link_ok
 
 router = APIRouter(prefix="/api")
 logger = logging.getLogger(__name__)
@@ -297,10 +297,12 @@ async def admin_upload(request: Request, file: UploadFile = File(...), x_admin_p
 
 
 @router.get("/files/{path:path}")
-async def get_file(path: str, user: Optional[dict] = Depends(optional_user), w: Optional[int] = Query(None, ge=1, le=4000)):
-    """The image, or with ?w= a WEBP no wider than that (rounded up to 240/480/960; larger = the original)."""
+async def get_file(path: str, user: Optional[dict] = Depends(optional_user), w: Optional[int] = Query(None, ge=1, le=4000),
+                   pt: Optional[str] = Query(None, max_length=600)):
+    """The image, or with ?w= a WEBP no wider than that (rounded up to 240/480/960; larger = the original).
+    ?pt= is a print partner's download link for this one file (see core.make_partner_link)."""
     rec = await db.files.find_one({"path": path, "is_deleted": False}, {"_id": 0})
-    allowed = bool(rec) and (rec.get("public") or (user and rec["owner_id"] == user["id"]))
+    allowed = bool(rec) and (rec.get("public") or (user and rec["owner_id"] == user["id"]) or partner_link_ok(pt, path))
     if rec and not allowed and user and is_admin_phone(user.get("phone")):
         # Admins may open files that belong to an order (artwork they must print), nothing else.
         src = f"/api/files/{path}"
