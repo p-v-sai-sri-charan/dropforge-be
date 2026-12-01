@@ -72,7 +72,8 @@ Thumbnails: `/api/files/<path>?w=480` returns a WEBP no wider than 240 / 480 / 9
   events `order.paid`, `payment.captured`, `refund.processed`, `refund.failed`, and a secret (also in `RAZORPAY_WEBHOOK_SECRET`).
   A checker also asks Razorpay every 5 minutes about orders still "awaiting payment", so a paid order is never lost.
 - **Refunds.** Cancelled orders with a refund due get a REFUND button in the admin orders page (full amount, via Razorpay).
-- **NimbusPost.** Fill `NIMBUSPOST_EMAIL` / `NIMBUSPOST_PASSWORD` and the `NIMBUSPOST_PICKUP_*` address. Checkout then shows
+- **NimbusPost.** Fill `NIMBUSPOST_API_KEY` / `NIMBUSPOST_API_SECRET` (NimbusPost → Settings → API; older accounts show an API
+  user email + password instead: use `NIMBUSPOST_EMAIL` / `NIMBUSPOST_PASSWORD`) and the `NIMBUSPOST_PICKUP_*` address. Checkout then shows
   "Arrives by …" (fastest courier + `PRINT_DAYS` working days) and blocks pincodes no courier serves. In admin orders,
   BOOK COURIER lists couriers by price, books one, and gives the AWB and label. Add the webhook
   `https://<api>/api/webhooks/nimbuspost?key=<NIMBUSPOST_WEBHOOK_KEY>`; the order moves to shipped / delivered by itself

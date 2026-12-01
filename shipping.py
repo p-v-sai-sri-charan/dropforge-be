@@ -82,18 +82,34 @@ async def pincode_info(pin: str) -> Optional[dict]:
 
 
 # ---------------------------------------------------------------- NimbusPost client
+def _creds() -> tuple:
+    """(login, password, api_key). NimbusPost hands out either an API user (email + password, used to log in) or an
+    API key + secret; NIMBUSPOST_API_KEY / NIMBUSPOST_API_SECRET are accepted as well as NIMBUSPOST_EMAIL / _PASSWORD."""
+    e = os.environ
+    key, secret = e.get("NIMBUSPOST_API_KEY", "").strip(), e.get("NIMBUSPOST_API_SECRET", "").strip()
+    login = e.get("NIMBUSPOST_EMAIL", "").strip() or key
+    password = e.get("NIMBUSPOST_PASSWORD", "").strip() or secret
+    return (login if password else ""), password, key
+
+
 def nimbus_ready() -> bool:
-    return all(os.environ.get(k) for k in ("NIMBUSPOST_EMAIL", "NIMBUSPOST_PASSWORD", "NIMBUSPOST_PICKUP_PINCODE"))
+    login, password, key = _creds()
+    return bool((login and password) or key) and bool(os.environ.get("NIMBUSPOST_PICKUP_PINCODE"))
 
 
 _token: dict = {"value": None, "at": 0.0}
+_mode: dict = {"value": None}  # "login" (Bearer token) or "key" (NP-API-KEY header), whichever NimbusPost accepted
 
 
 async def _login(http: httpx.AsyncClient) -> str:
     if _token["value"] and time.time() - _token["at"] < 50 * 60:
         return _token["value"]
-    r = await http.post(NP_URL + "users/login", json={"email": os.environ["NIMBUSPOST_EMAIL"], "password": os.environ["NIMBUSPOST_PASSWORD"]})
-    body = r.json()
+    login, password, _ = _creds()
+    r = await http.post(NP_URL + "users/login", json={"email": login, "password": password})
+    try:
+        body = r.json()
+    except Exception:
+        body = {}
     if not body.get("status"):
         raise RuntimeError(f"NimbusPost login failed: {body.get('message', r.status_code)}")
     tok = body["data"]["token"] if isinstance(body.get("data"), dict) else body.get("data")
@@ -101,14 +117,31 @@ async def _login(http: httpx.AsyncClient) -> str:
     return tok
 
 
+async def _auth_headers(http: httpx.AsyncClient) -> dict:
+    login, password, key = _creds()
+    if _mode["value"] != "key" and login and password:
+        try:
+            tok = await _login(http)
+            _mode["value"] = "login"
+            return {"Authorization": f"Bearer {tok}"}
+        except RuntimeError:
+            if not key:
+                raise
+    if not key:
+        raise RuntimeError("NimbusPost credentials are missing")
+    _mode["value"] = "key"  # API key accounts: the key goes in a header on every call, no login step
+    return {"NP-API-KEY": key}
+
+
 async def np_call(method: str, path: str, payload: Optional[dict] = None) -> dict:
     """One NimbusPost API call. Returns the parsed body; raises RuntimeError with NimbusPost's own message on failure."""
     async with httpx.AsyncClient(timeout=30) as http:
         for attempt in (1, 2):
-            tok = await _login(http)
-            r = await http.request(method, NP_URL + path, json=payload, headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"})
-            if r.status_code == 401 and attempt == 1:  # expired token: log in again once
+            auth = await _auth_headers(http)
+            r = await http.request(method, NP_URL + path, json=payload, headers={**auth, "Content-Type": "application/json"})
+            if r.status_code == 401 and attempt == 1:  # expired token (or the other kind of credentials): try again once
                 _token["value"] = None
+                _mode["value"] = "key" if _mode["value"] == "login" and _creds()[2] else None
                 continue
             try:
                 body = r.json()
