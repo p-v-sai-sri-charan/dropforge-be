@@ -1,6 +1,6 @@
 // Load test for the public, read-heavy endpoints (k6: https://k6.io).
 //
-//   k6 run -e API=https://api.dropforge.in scripts/loadtest.js
+//   k6 run -e API=https://api.nexusagents.cloud scripts/loadtest.js
 //
 // Run it from your own machine or a spare VPS, never during a sale. The API limits each IP (RATE_LIMIT_PER_MIN,
 // default 240/min), so from one machine most requests past that come back 429: that is the limiter working, and
