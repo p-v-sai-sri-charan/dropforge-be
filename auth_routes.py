@@ -83,7 +83,9 @@ def _public(user: dict) -> dict:
 
 async def public_user(user: dict) -> dict:
     """The signed-in user as the app sees it: identity, region, profile details and creator status."""
-    c = await db.creators.find_one({"user_id": user["id"]}, {"_id": 0, "status": 1})
+    from store_routes import creators_on
+
+    c = await db.creators.find_one({"user_id": user["id"]}, {"_id": 0, "status": 1}) if await creators_on() else None
     return {
         **_public(user),
         **{k: user.get(k) for k in PROFILE_FIELDS},

@@ -55,7 +55,7 @@ async def couriers(oid: str, request: Request, x_admin_pin: Optional[str] = Head
     o = await _order(oid)
     pin = str((o.get("shipping") or {}).get("postal", "")).strip()
     try:
-        return await shipping.courier_rates(pin, o.get("product", "catalog"), o.get("qty", 1), o["amount"] / 100)
+        return await shipping.courier_rates(pin, o.get("product", "catalog"), o.get("qty", 1), o["amount"] / 100, cod=o.get("payment_method") == "cod")
     except RuntimeError as e:
         raise HTTPException(502, f"NimbusPost: {e}")
 

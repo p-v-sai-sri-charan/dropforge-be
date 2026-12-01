@@ -47,6 +47,11 @@ def test_validation():
     assert c.put("/api/auth/me", json={"name": "X Y"}).status_code == 401
 
 def test_creator_status_flows_through():
+    import store_routes
+
+    store_routes.db = mdb
+    assert c.get("/api/auth/me", headers=H).json()["creator_status"] is None  # programme closed: no creator status
+    run(mdb.settings.update_one({"key": "store"}, {"$set": {"creators_enabled": True}}, upsert=True))
     run(mdb.creators.insert_one({"user_id": "u1", "status": "pending"}))
     assert c.get("/api/auth/me", headers=H).json()["creator_status"] == "pending"
     run(mdb.creators.update_one({"user_id": "u1"}, {"$set": {"status": "approved"}}))

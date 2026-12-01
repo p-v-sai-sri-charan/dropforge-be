@@ -21,10 +21,15 @@ def admin(request: Request, pin: Optional[str]):
 
 # ---------- store settings ----------
 class StoreSettings(BaseModel):
-    first_order_pct: float = Field(ge=0, le=90)
-    commission_pct: float = Field(ge=0, le=90)
+    first_order_pct: float = Field(default=10, ge=0, le=90)
+    commission_pct: float = Field(default=15, ge=0, le=90)
     birthday_pct: float = Field(default=15, ge=0, le=90)  # 0 = no birthday offers
     creator_code_max_pct: float = Field(default=20, ge=0, le=50)  # highest discount a creator may give on their own products
+    creators_enabled: bool = False  # creator programme (apply, creator stores and products); off until an admin opens it
+    cod_enabled: bool = False  # cash on delivery (India, INR)
+    cod_fee: float = Field(default=49, ge=0, le=500)  # rupees added to COD orders
+    cod_max: float = Field(default=3000, ge=100, le=100000)  # largest order total (rupees) allowed as COD
+    cod_max_open: int = Field(default=2, ge=1, le=20)  # COD orders one customer may have open at a time
 
 
 async def load_store() -> StoreSettings:
@@ -32,10 +37,20 @@ async def load_store() -> StoreSettings:
     return StoreSettings(**doc) if doc else StoreSettings(first_order_pct=10, commission_pct=15)
 
 
+async def creators_on() -> bool:
+    return (await load_store()).creators_enabled
+
+
+async def require_creators():
+    if not await creators_on():
+        raise HTTPException(403, "The creator programme isn't open yet")
+
+
 @router.get("/store/settings")
 async def store_settings():
     s = await load_store()
-    return {"first_order_pct": s.first_order_pct}
+    return {"first_order_pct": s.first_order_pct, "creators_enabled": s.creators_enabled,
+            "cod": {"enabled": s.cod_enabled, "fee": s.cod_fee, "max": s.cod_max}}
 
 
 @router.get("/admin/store-settings")
@@ -46,9 +61,11 @@ async def admin_store_settings(request: Request, x_admin_pin: Optional[str] = He
 
 @router.put("/admin/store-settings")
 async def put_store_settings(body: StoreSettings, request: Request, x_admin_pin: Optional[str] = Header(None)):
+    """Saves only the fields sent, so the discount page and the creators / COD switches don't overwrite each other."""
     admin(request, x_admin_pin)
-    await db.settings.update_one({"key": "store"}, {"$set": body.model_dump()}, upsert=True)
-    return body
+    merged = StoreSettings(**{**(await load_store()).model_dump(), **body.model_dump(exclude_unset=True)})
+    await db.settings.update_one({"key": "store"}, {"$set": merged.model_dump()}, upsert=True)
+    return merged
 
 
 # ---------- discounts ----------
@@ -147,6 +164,7 @@ async def creator_codes(user: dict = Depends(current_user)):
 
 @router.post("/creators/codes")
 async def add_creator_code(body: CreatorCodeIn, user: dict = Depends(current_user)):
+    await require_creators()
     c = await _creator(user, approved=True)
     cap = (await load_store()).creator_code_max_pct
     if cap <= 0:
@@ -166,6 +184,7 @@ async def add_creator_code(body: CreatorCodeIn, user: dict = Depends(current_use
 
 @router.patch("/creators/codes/{code}")
 async def toggle_creator_code(code: str, body: CodeActiveIn, user: dict = Depends(current_user)):
+    await require_creators()
     c = await _creator(user, approved=True)
     r = await db.discounts.update_one({"code": code.upper(), "creator_id": c["id"]}, {"$set": {"active": body.active}})
     if not r.matched_count:
@@ -281,6 +300,8 @@ async def list_products(
     words = [w for w in re.split(r"\s+", (q or "").strip()) if w][:6]
     if words:
         query["$and"] = [{"$or": [{f: {"$regex": re.escape(w), "$options": "i"}} for f in ("name", "description", "tags")]} for w in words]
+    if not await creators_on():  # creator programme closed: only the shop's own products
+        query["creator_id"] = None
     q = query
     return await _with_creators(await db.catalog_products.find(q, {"_id": 0}).sort([("created_at", -1), ("id", 1)]).skip(skip).limit(limit).to_list(limit))
 
@@ -288,7 +309,7 @@ async def list_products(
 @router.get("/catalog/products/{pid}")
 async def get_product(pid: str, currency: Optional[Literal["INR", "USD", "GBP", "EUR", "AED"]] = None):
     doc = await db.catalog_products.find_one({"id": pid, "status": "active", **({f"prices.{currency}": {"$gt": 0}} if currency else {})}, {"_id": 0})
-    if not doc:
+    if not doc or (doc.get("creator_id") and not await creators_on()):
         raise HTTPException(404, "Product not found")
     return (await _with_creators([doc]))[0]
 
@@ -359,6 +380,7 @@ async def _creator(user: dict, approved: bool = False) -> dict:
 
 @router.post("/creators/apply")
 async def creator_apply(body: CreatorIn, user: dict = Depends(current_user)):
+    await require_creators()
     from auth_routes import _is_test
 
     if not (user["phone"].startswith("+91") or _is_test(user["phone"])):
@@ -416,6 +438,7 @@ async def _link_design(user: dict, design_id: str) -> dict:
 
 @router.post("/creators/products")
 async def creator_add_product(body: ProductIn, user: dict = Depends(current_user)):
+    await require_creators()
     c = await _creator(user, approved=True)
     await _check_category(body.category_id)
     if not body.design_id:
@@ -430,6 +453,7 @@ async def creator_add_product(body: ProductIn, user: dict = Depends(current_user
 
 @router.put("/creators/products/{pid}")
 async def creator_edit_product(pid: str, body: ProductIn, user: dict = Depends(current_user)):
+    await require_creators()
     c = await _creator(user, approved=True)
     await _check_category(body.category_id)
     old = await db.catalog_products.find_one({"id": pid, "creator_id": c["id"]}, {"_id": 0})
@@ -489,6 +513,7 @@ class StoreIn(BaseModel):
 
 @router.put("/creators/me/store")
 async def creator_set_store(body: StoreIn, user: dict = Depends(current_user)):
+    await require_creators()
     c = await _creator(user, approved=True)
     slug = body.slug.strip().lower()
     if not SLUG_RE.match(slug) or slug in RESERVED_SLUGS:
@@ -503,7 +528,7 @@ async def creator_set_store(body: StoreIn, user: dict = Depends(current_user)):
 async def creator_store(slug: str, currency: Optional[Literal["INR", "USD", "GBP", "EUR", "AED"]] = None):
     """Public storefront: one creator's live products."""
     c = await db.creators.find_one({"slug": slug.lower(), "status": "approved"}, {"_id": 0})
-    if not c:
+    if not c or not await creators_on():
         raise HTTPException(404, "Store not found")
     q = {"creator_id": c["id"], "status": "active", **({f"prices.{currency}": {"$gt": 0}} if currency else {})}
     products = await _with_creators(await db.catalog_products.find(q, {"_id": 0}).sort("created_at", -1).to_list(200))

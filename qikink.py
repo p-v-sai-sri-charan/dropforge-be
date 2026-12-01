@@ -228,7 +228,8 @@ def build_order(order: dict, number: str, sku: str, designs: list, email: str, s
             "design_link": d.get("link", ""),
             "mockup_link": d["mockup"],
         })
-    return {"order_number": number, "qikink_shipping": "1", "gateway": "Prepaid", "total_order_value": str(total),
+    gateway = "COD" if order.get("payment_method") == "cod" else "Prepaid"  # COD: Qikink's courier collects the cash
+    return {"order_number": number, "qikink_shipping": "1", "gateway": gateway, "total_order_value": str(total),
             "line_items": [item], "shipping_address": _address(order, email, state)}
 
 

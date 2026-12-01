@@ -247,10 +247,10 @@ def _rate(raw: dict) -> Optional[dict]:
     return {"id": cid, "name": str(name or "Courier"), "total": round(total or 0.0, 2), "edd": edd}
 
 
-async def courier_rates(pin: str, product: str = "catalog", qty: int = 1, amount_rupees: float = 999) -> list:
+async def courier_rates(pin: str, product: str = "catalog", qty: int = 1, amount_rupees: float = 999, cod: bool = False) -> list:
     """Couriers that can take this parcel to the pincode, cheapest first."""
     body = await np_call("POST", "serviceability", {
-        "pickupPincode": int(os.environ["NIMBUSPOST_PICKUP_PINCODE"].strip()), "deliveryPincode": int(pin), "paymentMode": "prepaid",
+        "pickupPincode": int(os.environ["NIMBUSPOST_PICKUP_PINCODE"].strip()), "deliveryPincode": int(pin), "paymentMode": "cod" if cod else "prepaid",
         "packages": [parcel(product, qty)], "orderValuePaise": int(round(amount_rupees * 100)),
     })
     data = _data(body)
@@ -335,8 +335,8 @@ async def shipment_payload(order: dict, courier_id: Optional[str] = None) -> dic
     payload = {
         "order_number": order_number(order),
         "order_type": "b2c",
-        "payment_mode": "prepaid",
-        "order_collectable_amount": 0,
+        "payment_mode": "cod" if order.get("payment_method") == "cod" else "prepaid",
+        "order_collectable_amount": total if order.get("payment_method") == "cod" else 0,
         "warehouse_id": warehouse_id(),
         "shipping_address": addr,
         "items": [{

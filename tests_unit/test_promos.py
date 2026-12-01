@@ -64,6 +64,7 @@ def test_leap_day_birthdays():
 
 
 def test_creator_codes():
+    run(mdb.settings.update_one({"key": "store"}, {"$set": {"creators_enabled": True}}, upsert=True))  # programme open
     run(mdb.users.insert_one({"id": "cr", "phone": "+91d"}))
     run(mdb.creators.insert_one({"id": "c1", "user_id": "cr", "status": "approved", "slug": "ava", "display_name": "Ava"}))
     assert c.post("/api/creators/codes", headers=H("u3"), json={"code": "AVA10", "percent": 10}).status_code == 404  # not a creator

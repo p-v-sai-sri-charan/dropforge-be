@@ -49,6 +49,7 @@ class OrderIn(BaseModel):
     discount_code: Optional[str] = Field(default=None, max_length=20)
     shipping: Optional[Shipping] = None
     attribution: Optional[Attribution] = None  # campaign / link the customer came from (promotion tracking)
+    payment_method: Literal["online", "cod"] = "online"  # cod = cash on delivery (India only, when the admin allows it)
 
 
 PAID_STATES = ["paid", "printed", "shipped", "delivered"]
@@ -62,6 +63,11 @@ async def resolve_item(user: dict, body: OrderIn) -> dict:
         p = await db.catalog_products.find_one({"id": body.product_id, "status": "active"}, {"_id": 0})
         if not p:
             raise HTTPException(404, "Product not found")
+        if p.get("creator_id"):
+            from store_routes import creators_on
+
+            if not await creators_on():
+                raise HTTPException(404, "Product not found")
         price = p["prices"].get(body.currency)
         if not price:
             raise HTTPException(400, f"This product isn't sold in {body.currency}")
@@ -107,8 +113,28 @@ async def quote_for(user: dict, body: OrderIn) -> dict:
             code_error = e.detail
     discount = int(round(subtotal * pct / 100))
     total = max(100, subtotal - discount)
+    cod_fee, cod_error = 0, None
+    if body.payment_method == "cod":
+        cod_error = await cod_problem(user, body, store, total)
+        if not cod_error:
+            cod_fee = int(round(store.cod_fee * 100))
     return {"item": item, "subtotal": subtotal, "discount": subtotal - total if discount else 0, "discount_pct": pct,
-            "discount_label": label, "total": total, "currency": body.currency, "code_error": code_error}
+            "discount_label": label, "cod_fee": cod_fee, "cod_error": cod_error, "total": total + cod_fee, "currency": body.currency,
+            "code_error": code_error}
+
+
+async def cod_problem(user: dict, body: OrderIn, store, total: int) -> Optional[str]:
+    """Why this order can't be cash on delivery (None = it can)."""
+    if not store.cod_enabled:
+        return "Cash on delivery isn't available"
+    if body.currency != "INR" or (body.shipping and body.shipping.country.strip().lower() not in ("india", "in")):
+        return "Cash on delivery is only available in India"
+    if total > store.cod_max * 100:
+        return f"Cash on delivery is available on orders up to ₹{store.cod_max:,.0f}"
+    open_cod = await db.orders.count_documents({"user_id": user["id"], "payment_method": "cod", "status": {"$in": ["paid", "printed", "shipped"]}})
+    if open_cod >= store.cod_max_open:
+        return "You already have cash on delivery orders on the way. Pay online for this one"
+    return None
 
 
 @router.post("/orders/quote")
@@ -176,11 +202,14 @@ async def create_order(body: OrderIn, user: dict = Depends(current_user)):
         if info and not body.shipping.state:  # state is needed for the GST invoice and the courier
             body.shipping.state = info["state"]
         body.shipping.postal = pin
-    if not payments_enabled():
+    cod = body.payment_method == "cod"
+    if not cod and not payments_enabled():
         raise HTTPException(503, "Card payments aren't set up yet")
     q = await quote_for(user, body)
     if q["code_error"]:
         raise HTTPException(400, q["code_error"])
+    if cod and q["cod_error"]:
+        raise HTTPException(400, q["cod_error"])
     item = q["item"]
     amount = q["total"]
     oid = str(uuid.uuid4())
@@ -189,15 +218,17 @@ async def create_order(body: OrderIn, user: dict = Depends(current_user)):
     if garment:
         pc = (await load_config()).products[garment]
         areas = {"front": pc.front.model_dump(), "back": pc.back.model_dump()}  # print areas as they were when ordered
-    rzp = razorpay.Client(auth=(os.environ["RAZORPAY_KEY_ID"], os.environ["RAZORPAY_KEY_SECRET"]))
-    try:
-        r = await run_in_threadpool(
-            rzp.order.create, {"amount": amount, "currency": body.currency, "receipt": oid[:40], "notes": {"item": item["name"][:60]}}
-        )
-    except Exception as e:
-        logger.warning("razorpay order failed: %s", e)
-        msg = "Payment provider rejected this currency" if body.currency != "INR" else "Couldn't start payment, try again"
-        raise HTTPException(502, msg)
+    r = {"id": None}
+    if not cod:
+        rzp = razorpay.Client(auth=(os.environ["RAZORPAY_KEY_ID"], os.environ["RAZORPAY_KEY_SECRET"]))
+        try:
+            r = await run_in_threadpool(
+                rzp.order.create, {"amount": amount, "currency": body.currency, "receipt": oid[:40], "notes": {"item": item["name"][:60]}}
+            )
+        except Exception as e:
+            logger.warning("razorpay order failed: %s", e)
+            msg = "Payment provider rejected this currency" if body.currency != "INR" else "Couldn't start payment, try again"
+            raise HTTPException(502, msg)
     order = {
         "id": oid,
         "user_id": user["id"],
@@ -219,10 +250,12 @@ async def create_order(body: OrderIn, user: dict = Depends(current_user)):
         "discount": q["discount"],
         "discount_label": q["discount_label"],
         "amount": amount,
+        "payment_method": body.payment_method,
+        "cod_fee": q["cod_fee"],
         "shipping": body.shipping.model_dump(),
         "status": "created",
         "history": [{"status": "created", "at": datetime.now(timezone.utc).isoformat()}],
-        "razorpay_order_id": r["id"],
+        **({"razorpay_order_id": r["id"]} if r["id"] else {}),
         "design_snapshot": item["snapshot"],
         "print_areas": areas,
         "attribution": (body.attribution.clean() if body.attribution else None) or user.get("attribution"),
@@ -230,6 +263,10 @@ async def create_order(body: OrderIn, user: dict = Depends(current_user)):
         "day": ist_day(),  # India-time day, for daily reports
     }
     await db.orders.insert_one(dict(order))
+    if cod:  # confirmed straight away; the courier collects the money
+        saved = await db.orders.find_one({"id": oid})
+        await fulfil_paid(saved, "COD", {"cod_due": amount}, source="cod")
+        return {"order": _customer(await db.orders.find_one({"id": oid})), "checkout": None}
     return {
         "order": _public(order),
         "checkout": {
@@ -389,7 +426,10 @@ async def change_status(o: dict, status: str, extra: Optional[dict] = None) -> d
             await db.catalog_products.update_one({"id": o["product_id"]}, {"$inc": {f"stock.{o['size']}": o["qty"]}})
         await db.earnings.update_many({"order_id": oid, "status": "pending"}, {"$set": {"status": "void"}})
     now = datetime.now(timezone.utc).isoformat()
-    patch = {"status": status, **({"refund_due": True} if status == "cancelled" else {}), **(extra or {})}
+    paid_online = o.get("payment_method") != "cod"  # COD: nothing was paid before delivery
+    patch = {"status": status, **({"refund_due": paid_online} if status == "cancelled" else {}), **(extra or {})}
+    if status == "delivered" and not paid_online:
+        patch["cod_collected_at"] = datetime.now(timezone.utc).isoformat()
     await db.orders.update_one({"id": oid}, {"$set": patch, "$push": {"history": {"status": status, "at": now}}})
     phone = o.get("phone") or (await db.users.find_one({"id": o["user_id"]}, {"phone": 1}) or {}).get("phone")
     sms = bool(phone) and await run_in_threadpool(
@@ -444,7 +484,7 @@ async def cancel_my_order(oid: str, user: dict = Depends(current_user)):
     now = datetime.now(timezone.utc).isoformat()
     r = await db.orders.update_one(
         {"_id": o["_id"], "status": "paid", "partner.status": {"$nin": ["sent", "sending"]}},  # only while still unprocessed
-        {"$set": {"status": "cancelled", "refund_due": True, "cancelled_by": "customer"}, "$push": {"history": {"status": "cancelled", "at": now}}},
+        {"$set": {"status": "cancelled", "refund_due": o.get("payment_method") != "cod", "cancelled_by": "customer"}, "$push": {"history": {"status": "cancelled", "at": now}}},
     )
     if not r.modified_count:
         raise HTTPException(400, CANCEL_MESSAGES["processed"])

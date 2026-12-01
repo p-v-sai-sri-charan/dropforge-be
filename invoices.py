@@ -151,7 +151,7 @@ async def render(order: dict) -> bytes:
         pdf.cell(150, 6, label, align="R")
         pdf.cell(40, 6, val, align="R", new_x="LMARGIN", new_y="NEXT")
     pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(150, 8, "Total paid", align="R")
+    pdf.cell(150, 8, "Total (cash on delivery)" if order.get("payment_method") == "cod" else "Total paid", align="R")
     pdf.cell(40, 8, _money(n["total"], cur), align="R", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(6)
     pdf.set_font("Helvetica", "", 8)
