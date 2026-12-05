@@ -95,13 +95,22 @@ async def resolve_item(user: dict, body: OrderIn) -> dict:
             "color": design["color"], "photo": design.get("thumb"), "unit": int(round(unit * 100)), "snapshot": design}
 
 
+async def check_market(body: OrderIn, store):
+    """Only currencies the admin has switched on; INR orders ship within India only."""
+    if body.currency not in store.currencies:
+        raise HTTPException(400, f"Prices in {body.currency} aren't available. Prices are in {store.currencies[0]}.")
+    if body.shipping and body.currency == "INR" and body.shipping.country.strip().lower() not in ("india", "in"):
+        raise HTTPException(400, "We currently ship within India only")
+
+
 async def quote_for(user: dict, body: OrderIn) -> dict:
     from store_routes import find_discount, load_store
 
+    store = await load_store()
+    await check_market(body, store)
     item = await resolve_item(user, body)
     subtotal = item["unit"] * body.qty
     pct, label, code_error = 0.0, None, None
-    store = await load_store()
     if store.first_order_pct > 0 and not await db.orders.find_one({"user_id": user["id"], "status": {"$in": PAID_STATES}}, {"_id": 1}):
         pct, label = store.first_order_pct, "FIRST ORDER"
     if body.discount_code and body.discount_code.strip():

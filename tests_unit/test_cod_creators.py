@@ -104,3 +104,15 @@ def test_creator_programme_switch():
     assert sorted(ids()) == ["crt", "own"]
     assert c.get("/api/stores/asha").json()["creator"]["slug"] == "asha"
     assert c.get("/api/catalog/products/crt").status_code == 200
+
+
+def test_only_enabled_currencies():
+    body = {"product_id": "own", "size": "M", "qty": 1, "currency": "USD", "shipping": {**SHIP, "country": "United States"}}
+    assert c.get("/api/store/settings").json()["currencies"] == ["INR"]  # India only by default
+    assert "aren't available" in c.post("/api/orders/quote", json=body).json()["detail"]
+    r = c.post("/api/orders/quote", json={**body, "currency": "INR"})
+    assert r.status_code == 400 and "India only" in r.json()["detail"]
+    s = c.put("/api/admin/store-settings", json={"currencies": ["usd", "XYZ"]}).json()
+    assert s["currencies"] == ["INR", "USD"] and s["cod_enabled"]  # INR always kept, unknown dropped, other settings kept
+    run(mdb.catalog_products.update_one({"id": "own"}, {"$set": {"prices.USD": 15}}))
+    assert c.post("/api/orders/quote", json=body).json()["total"] == 1500

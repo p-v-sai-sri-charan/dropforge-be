@@ -30,6 +30,15 @@ class StoreSettings(BaseModel):
     cod_fee: float = Field(default=49, ge=0, le=500)  # rupees added to COD orders
     cod_max: float = Field(default=3000, ge=100, le=100000)  # largest order total (rupees) allowed as COD
     cod_max_open: int = Field(default=2, ge=1, le=20)  # COD orders one customer may have open at a time
+    # Currencies customers can buy in. INR only = India only. Product prices in other currencies stay saved either way.
+    currencies: List[str] = Field(default_factory=lambda: ["INR"])
+
+    @field_validator("currencies")
+    @classmethod
+    def _currencies(cls, v):
+        allowed = ("INR", "USD", "GBP", "EUR", "AED")
+        out = ["INR"] + [c for c in dict.fromkeys(x.upper() for x in v) if c in allowed and c != "INR"]
+        return out
 
 
 async def load_store() -> StoreSettings:
@@ -49,7 +58,7 @@ async def require_creators():
 @router.get("/store/settings")
 async def store_settings():
     s = await load_store()
-    return {"first_order_pct": s.first_order_pct, "creators_enabled": s.creators_enabled,
+    return {"first_order_pct": s.first_order_pct, "creators_enabled": s.creators_enabled, "currencies": s.currencies,
             "cod": {"enabled": s.cod_enabled, "fee": s.cod_fee, "max": s.cod_max}}
 
 
