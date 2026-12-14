@@ -101,13 +101,16 @@ async def plan(order: dict) -> dict:
             if (p or {}).get("design_id"):  # creator product: follows the garment of its design
                 return await _studio_plan(order, ((order.get("design_snapshot") or {}).get("design") or {}))
             return inhouse()
-        if not (f.get("prefix") and f.get("color_code") and f.get("designs")):
-            return inhouse("This product's Qikink garment, colour or design code isn't filled in")
+        code = (f.get("color_codes") or {}).get(str(order.get("color") or "").upper()) or f.get("color_code")
+        if not (f.get("prefix") and code and f.get("designs")):
+            return inhouse(f"No Qikink colour set for {order.get('color_name') or 'this colour'}" if f.get("prefix") and f.get("designs")
+                           else "This product's Qikink garment, colour or design code isn't filled in")
         photos = (p or {}).get("photos") or []
-        if not photos:
+        mock = order.get("photo") or (photos[0] if photos else None)
+        if not mock:
             return inhouse("Qikink needs a mockup image: add a product photo")
-        sku = f"{f['prefix']}-{f['color_code']}-{qikink.sku_size(order.get('size', ''))}"
-        designs = [{"code": d["code"], "placement": d.get("placement", "fr"), "mockup": file_link(photos[0])} for d in f["designs"]]
+        sku = f"{f['prefix']}-{code}-{qikink.sku_size(order.get('size', ''))}"
+        designs = [{"code": d["code"], "placement": d.get("placement", "fr"), "mockup": file_link(mock)} for d in f["designs"]]
         return await _check({"route": "qikink", "sku": sku, "designs": designs}, order)
     return await _studio_plan(order, order.get("design_snapshot") or {})
 
@@ -316,15 +319,22 @@ class DesignRef(BaseModel):
 class ProductFulfilment(BaseModel):
     route: Literal["inhouse", "qikink"] = "inhouse"
     prefix: str = Field(default="", max_length=20, pattern=r"^[A-Za-z0-9]*$")
-    color_code: str = Field(default="", max_length=10, pattern=r"^[A-Za-z0-9_]*$")
+    color_code: str = Field(default="", max_length=10, pattern=r"^[A-Za-z0-9_]*$")  # one-colour products
+    color_codes: Dict[str, str] = {}  # products in several colours: "#RRGGBB" -> Qikink colour code
     designs: List[DesignRef] = Field(default_factory=list, max_length=6)
+
+    @field_validator("color_codes")
+    @classmethod
+    def codes(cls, v):
+        return {k.strip().upper(): c.strip() for k, c in list(v.items())[:12]
+                if len(k.strip()) == 7 and k.strip().startswith("#") and c.strip().replace("_", "").isalnum() and len(c.strip()) <= 10}
 
 
 @router.put("/admin/products/{pid}/fulfilment")
 async def set_product_fulfilment(pid: str, body: ProductFulfilment, request: Request, x_admin_pin: Optional[str] = Header(None)):
     """Who prints this shop product. Qikink needs the garment, the colour and the design code(s) saved in Qikink."""
     check_pin(x_admin_pin, client_ip(request))
-    if body.route == "qikink" and not (body.prefix and body.color_code and body.designs):
+    if body.route == "qikink" and not (body.prefix and (body.color_code or body.color_codes) and body.designs):
         raise HTTPException(400, "For Qikink, pick the garment and colour and add the design code")
     r = await db.catalog_products.update_one({"id": pid}, {"$set": {"fulfilment": body.model_dump()}})
     if not r.matched_count:

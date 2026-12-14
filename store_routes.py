@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from core import check_pin, client_ip, current_user, db
 from files_routes import design_srcs, release_files
@@ -236,15 +236,35 @@ async def delete_category(cid: str, request: Request, x_admin_pin: Optional[str]
     admin(request, x_admin_pin)
     if await db.categories.find_one({"parent_id": cid}):
         raise HTTPException(400, "Delete its sub-categories first")
-    if await db.catalog_products.find_one({"category_id": cid}):
+    if await db.catalog_products.find_one({"$or": [{"category_id": cid}, {"category_ids": cid}]}):
         raise HTTPException(400, "Move or delete its products first")
     await db.categories.delete_one({"id": cid})
     return {"ok": True}
 
 
 # ---------- catalog products ----------
+class ColorVariant(BaseModel):
+    """One colour a product comes in (same design): its name, swatch and the photos showing it."""
+    name: str = Field(min_length=1, max_length=30)
+    hex: str = Field(pattern=r"^#[0-9A-Fa-f]{6}$")
+    photos: List[str] = Field(default_factory=list, max_length=8)
+
+    @field_validator("hex")
+    @classmethod
+    def upper(cls, v):
+        return v.upper()
+
+    @field_validator("photos")
+    @classmethod
+    def uploaded(cls, v):
+        if any(not p.startswith("/api/files/") for p in v):
+            raise ValueError("Photos must be uploaded first")
+        return v
+
+
 class ProductIn(BaseModel):
-    category_id: str
+    category_id: Optional[str] = None  # first of category_ids (kept for older apps)
+    category_ids: List[str] = Field(default_factory=list, max_length=10)  # e.g. Male + Unisex
     name: str = Field(min_length=2, max_length=80)
     description: str = Field(default="", max_length=2000)
     photos: List[str] = Field(default_factory=list, max_length=8)
@@ -252,6 +272,17 @@ class ProductIn(BaseModel):
     stock: Dict[str, int]
     status: Literal["active", "pending", "hidden"] = "active"
     design_id: Optional[str] = Field(default=None, max_length=60)  # creators: a saved studio design this product is printed from
+    colors: List[ColorVariant] = Field(default_factory=list, max_length=12)  # empty = one colour, no choice
+
+    @model_validator(mode="after")
+    def _categories(self):
+        ids = list(dict.fromkeys([c for c in self.category_ids if c] or ([self.category_id] if self.category_id else [])))
+        if not ids:
+            raise ValueError("Pick at least one category")
+        self.category_ids, self.category_id = ids, ids[0]
+        if len({c.hex for c in self.colors}) != len(self.colors):
+            raise ValueError("Each colour can only be added once")
+        return self
 
     @field_validator("photos")
     @classmethod
@@ -291,9 +322,10 @@ async def _with_creators(docs: List[dict]) -> List[dict]:
     return docs
 
 
-async def _check_category(cid: str):
-    if not await db.categories.find_one({"id": cid}):
-        raise HTTPException(404, "Category not found")
+async def _check_category(ids):
+    for cid in ids if isinstance(ids, list) else [ids]:
+        if not await db.categories.find_one({"id": cid}):
+            raise HTTPException(404, "Category not found")
 
 
 @router.get("/catalog/products")
@@ -305,10 +337,13 @@ async def list_products(
     q: Optional[str] = Query(None, max_length=60),  # shop search: every word must appear in the name, description or tags
 ):
     # With a currency, only products priced in it are shown (no price / 0 = not sold in that region).
-    query = {"status": "active", **({"category_id": category_id} if category_id else {}), **({f"prices.{currency}": {"$gt": 0}} if currency else {})}
+    query = {"status": "active", **({f"prices.{currency}": {"$gt": 0}} if currency else {})}
     words = [w for w in re.split(r"\s+", (q or "").strip()) if w][:6]
-    if words:
-        query["$and"] = [{"$or": [{f: {"$regex": re.escape(w), "$options": "i"}} for f in ("name", "description", "tags")]} for w in words]
+    conds = [{"$or": [{f: {"$regex": re.escape(w), "$options": "i"}} for f in ("name", "description", "tags")]} for w in words]
+    if category_id:  # products can sit in several categories
+        conds.append({"$or": [{"category_id": category_id}, {"category_ids": category_id}]})
+    if conds:
+        query["$and"] = conds
     if not await creators_on():  # creator programme closed: only the shop's own products
         query["creator_id"] = None
     q = query
@@ -332,7 +367,7 @@ async def admin_products(request: Request, x_admin_pin: Optional[str] = Header(N
 @router.post("/admin/products")
 async def admin_add_product(body: ProductIn, request: Request, x_admin_pin: Optional[str] = Header(None)):
     admin(request, x_admin_pin)
-    await _check_category(body.category_id)
+    await _check_category(body.category_ids)
     doc = {**body.model_dump(exclude={"design_id"}), "id": str(uuid.uuid4()), "creator_id": None, "created_at": now_iso()}
     await db.catalog_products.insert_one(dict(doc))
     return doc
@@ -341,7 +376,7 @@ async def admin_add_product(body: ProductIn, request: Request, x_admin_pin: Opti
 @router.put("/admin/products/{pid}")
 async def admin_edit_product(pid: str, body: ProductIn, request: Request, x_admin_pin: Optional[str] = Header(None)):
     admin(request, x_admin_pin)
-    await _check_category(body.category_id)
+    await _check_category(body.category_ids)
     r = await db.catalog_products.update_one({"id": pid}, {"$set": body.model_dump(exclude={"design_id"})})
     if not r.matched_count:
         raise HTTPException(404, "Product not found")
@@ -449,7 +484,7 @@ async def _link_design(user: dict, design_id: str) -> dict:
 async def creator_add_product(body: ProductIn, user: dict = Depends(current_user)):
     await require_creators()
     c = await _creator(user, approved=True)
-    await _check_category(body.category_id)
+    await _check_category(body.category_ids)
     if not body.design_id:
         raise HTTPException(400, "Attach a design made in the studio so we can print your product exactly")
     design = await _link_design(user, body.design_id)
@@ -464,7 +499,7 @@ async def creator_add_product(body: ProductIn, user: dict = Depends(current_user
 async def creator_edit_product(pid: str, body: ProductIn, user: dict = Depends(current_user)):
     await require_creators()
     c = await _creator(user, approved=True)
-    await _check_category(body.category_id)
+    await _check_category(body.category_ids)
     old = await db.catalog_products.find_one({"id": pid, "creator_id": c["id"]}, {"_id": 0})
     if not old:
         raise HTTPException(404, "Product not found")

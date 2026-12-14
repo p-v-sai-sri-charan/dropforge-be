@@ -50,6 +50,7 @@ class OrderIn(BaseModel):
     shipping: Optional[Shipping] = None
     attribution: Optional[Attribution] = None  # campaign / link the customer came from (promotion tracking)
     payment_method: Literal["online", "cod"] = "online"  # cod = cash on delivery (India only, when the admin allows it)
+    color: Optional[str] = Field(default=None, max_length=7)  # shop products sold in several colours: the one picked
 
 
 PAID_STATES = ["paid", "printed", "shipped", "delivered"]
@@ -76,8 +77,15 @@ async def resolve_item(user: dict, body: OrderIn) -> dict:
             raise HTTPException(400, "Pick a valid size")
         if left < body.qty:
             raise HTTPException(400, f"Only {left} left in size {body.size}" if left else f"Size {body.size} is sold out")
+        color, color_name, photo = None, None, (p["photos"] or [None])[0]
+        if p.get("colors"):
+            v = next((c for c in p["colors"] if c["hex"].upper() == (body.color or "").upper()), None)
+            if not v:
+                raise HTTPException(400, "Pick a colour")
+            color, color_name = v["hex"], v["name"]
+            photo = (v.get("photos") or [photo])[0]
         return {"kind": "catalog", "product_id": p["id"], "creator_id": p.get("creator_id"), "name": p["name"], "product": "catalog",
-                "color": None, "photo": (p["photos"] or [None])[0], "unit": int(round(price * 100)), "snapshot": p}
+                "color": color, "color_name": color_name, "photo": photo, "unit": int(round(price * 100)), "snapshot": p}
     if body.share_slug:
         sh = await db.shares.find_one({"slug": body.share_slug}, {"_id": 0})
         if not sh:
@@ -250,6 +258,7 @@ async def create_order(body: OrderIn, user: dict = Depends(current_user)):
         "design_name": item["name"],
         "product": item["product"],
         "color": item["color"],
+        **({"color_name": item["color_name"]} if item.get("color_name") else {}),
         "photo": item["photo"],
         "size": body.size,
         "qty": body.qty,

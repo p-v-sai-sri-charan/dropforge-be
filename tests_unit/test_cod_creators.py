@@ -116,3 +116,22 @@ def test_only_enabled_currencies():
     assert s["currencies"] == ["INR", "USD"] and s["cod_enabled"]  # INR always kept, unknown dropped, other settings kept
     run(mdb.catalog_products.update_one({"id": "own"}, {"$set": {"prices.USD": 15}}))
     assert c.post("/api/orders/quote", json=body).json()["total"] == 1500
+
+
+def test_product_in_several_categories_and_colours():
+    run(mdb.categories.insert_many([{"id": "male", "name": "Male"}, {"id": "female", "name": "Female"}, {"id": "unisex", "name": "Unisex"}]))
+    body = {"category_ids": ["male", "unisex", "male"], "name": "Chai Tee", "prices": {"INR": 699}, "stock": {"M": 3},
+            "colors": [{"name": "Black", "hex": "#111111", "photos": ["/api/files/r2/b.png"]}, {"name": "White", "hex": "#ffffff", "photos": []}]}
+    p = c.post("/api/admin/products", json=body).json()
+    assert p["category_ids"] == ["male", "unisex"] and p["category_id"] == "male" and p["colors"][1]["hex"] == "#FFFFFF"
+    assert c.post("/api/admin/products", json={**body, "category_ids": []}).status_code == 422
+    assert c.post("/api/admin/products", json={**body, "colors": body["colors"] * 2}).status_code == 422
+    names = lambda cid: [x["name"] for x in c.get(f"/api/catalog/products?category_id={cid}").json()]
+    assert "Chai Tee" in names("unisex") and "Chai Tee" in names("male") and "Chai Tee" not in names("female")
+    q = {"product_id": p["id"], "size": "M", "qty": 1, "currency": "INR", "shipping": SHIP}
+    assert c.post("/api/orders/quote", json=q).json()["detail"] == "Pick a colour"
+    assert c.post("/api/orders/quote", json={**q, "color": "#111111"}).json()["total"] == 69900
+    c.put("/api/admin/store-settings", json={"cod_max_open": 20})
+    o = c.post("/api/orders", json={**q, "color": "#111111", "payment_method": "cod"}).json()["order"]
+    assert o["color"] == "#111111" and o["color_name"] == "Black" and o["photo"] == "/api/files/r2/b.png"
+    assert c.delete("/api/admin/categories/unisex").status_code == 400  # still used

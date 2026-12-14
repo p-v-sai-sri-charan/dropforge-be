@@ -214,3 +214,21 @@ def test_canvas_fits_tall_areas_in_height():
 
     W, H, w_in, h_in = printfile.canvas_size("sleeveless", {"w": 0.4, "h": 0.5})  # tall area
     assert h_in <= 18.0001 and w_in < 14 and abs(H - h_in * 300) <= 1
+
+
+def test_colour_variants_use_their_own_qikink_colour():
+    run(mdb.qikink_skus.insert_many([{"sku": "MRnHs-Wh-M", "prefix": "MRnHs"}, {"sku": "MRnHs-Bk-M", "prefix": "MRnHs"}]))
+    run(mdb.catalog_products.insert_one({"id": "pc", "photos": ["/api/files/public/a/cover.png"],
+                                         "colors": [{"name": "White", "hex": "#FFFFFF", "photos": ["/api/files/public/a/white.png"]},
+                                                    {"name": "Red", "hex": "#C8102E", "photos": []}]}))
+    c.put("/api/admin/products/pc/fulfilment", json={"route": "qikink", "prefix": "MRnHs", "color_codes": {"#ffffff": "Wh"},
+                                                    "designs": [{"code": "HL_chai", "placement": "fr"}]})
+    _order("o-white", product_id="pc", size="M", color="#FFFFFF", color_name="White", photo="/api/files/public/a/white.png")
+    run(fulfilment.on_paid("o-white"))
+    r = c.post("/api/admin/orders/o-white/partner").json()
+    item = sent[-1]["line_items"][0]
+    assert r["partner"]["status"] == "sent" and item["sku"] == "MRnHs-Wh-M" and "white.png?pt=" in item["designs"][0]["mockup_link"]
+    _order("o-red", product_id="pc", size="M", color="#C8102E", color_name="Red")
+    run(fulfilment.on_paid("o-red"))
+    o = run(mdb.orders.find_one({"id": "o-red"}))
+    assert o["fulfil_route"] == "inhouse" and "Red" in o["fulfil_note"]  # no Qikink colour for red -> printed in-house
