@@ -34,6 +34,7 @@ class ProductConfig(BaseModel):
     front: PrintArea
     back: PrintArea
     prices: Dict[str, float]
+    back_prices: Dict[str, float] = {}  # extra charged when BOTH front and back are printed (0 = no extra)
     colors: List[str] = []  # garment colors offered for THIS product (empty = filled with the defaults)
     sizes: List[str] = []  # sizes offered for THIS product
 
@@ -66,6 +67,13 @@ class ProductConfig(BaseModel):
             if p is None or not (1 <= p <= 1_000_000):
                 raise ValueError(f"Price for {c} must be between 1 and 1,000,000")
         self.prices = {c: round(float(self.prices[c]), 2) for c in CURRENCIES}
+        extra = {}
+        for c in CURRENCIES:
+            v = float(self.back_prices.get(c) or 0)
+            if not (0 <= v <= 1_000_000):
+                raise ValueError(f"Back print extra for {c} must be between 0 and 1,000,000")
+            extra[c] = round(v, 2)
+        self.back_prices = extra
         return self
 
 
@@ -129,6 +137,15 @@ DEFAULT_CONFIG = PrintConfig(
     max_scale=2.5,
     colors=["#FFFFFF", "#111111", "#C8102E", "#1F3A93", "#2E7D32", "#F2C94C", "#9E9E9E", "#FF4400", "#E8D5B7", "#6A1B9A"],
 )
+
+
+def both_sides(design: dict) -> bool:
+    return bool(design.get("front")) and bool(design.get("back"))
+
+
+def design_price(pc: ProductConfig, design: dict, currency: str) -> float:
+    """Unit price of a custom design: the garment price, plus the back print extra when both sides carry print."""
+    return pc.prices[currency] + (pc.back_prices.get(currency, 0) if both_sides(design) else 0)
 
 
 async def load_config() -> PrintConfig:

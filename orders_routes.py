@@ -98,7 +98,9 @@ async def resolve_item(user: dict, body: OrderIn) -> dict:
     product = design.get("product", "tee")
     if body.size not in cfg.products[product].sizes:
         raise HTTPException(400, "Pick a valid size")
-    unit = cfg.products[product].prices[body.currency]
+    from config_store import design_price
+
+    unit = design_price(cfg.products[product], design, body.currency)
     return {"kind": "share" if body.share_slug else "custom", "design_id": design["id"], "name": design["name"], "product": product,
             "color": design["color"], "photo": design.get("thumb"), "unit": int(round(unit * 100)), "snapshot": design}
 
