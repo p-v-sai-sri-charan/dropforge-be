@@ -273,6 +273,7 @@ class ProductIn(BaseModel):
     status: Literal["active", "pending", "hidden"] = "active"
     design_id: Optional[str] = Field(default=None, max_length=60)  # creators: a saved studio design this product is printed from
     colors: List[ColorVariant] = Field(default_factory=list, max_length=12)  # empty = one colour, no choice
+    customisable: bool = False  # shop products with a linked design: buyers may open a copy in the studio (off for e.g. tie-dye)
 
     @model_validator(mode="after")
     def _categories(self):
@@ -313,6 +314,7 @@ async def _with_creators(docs: List[dict]) -> List[dict]:
         dz = d.pop("design", None)
         if dz:
             d["design_id"], d["design_name"] = dz.get("id"), dz.get("name")
+        d["customisable"] = bool(d.get("customisable") and dz and not d.get("creator_id"))
     ids = {d["creator_id"] for d in docs if d.get("creator_id")}
     found = {c["id"]: c async for c in db.creators.find({"id": {"$in": list(ids)}}, {"_id": 0, "id": 1, "display_name": 1, "slug": 1})}
     for d in docs:
@@ -350,6 +352,17 @@ async def list_products(
     return await _with_creators(await db.catalog_products.find(q, {"_id": 0}).sort([("created_at", -1), ("id", 1)]).skip(skip).limit(limit).to_list(limit))
 
 
+@router.get("/catalog/products/{pid}/customise")
+async def customise_product(pid: str):
+    """A starting point for the studio: the layers of a shop product the admin marked as customisable.
+    The buyer edits a copy; the product itself never changes."""
+    doc = await db.catalog_products.find_one({"id": pid, "status": "active", "creator_id": None, "customisable": True}, {"_id": 0, "name": 1, "design": 1})
+    dz = (doc or {}).get("design")
+    if not dz:
+        raise HTTPException(404, "This product can't be customised")
+    return {"name": doc["name"][:60], **{k: dz.get(k) for k in ("product", "color", "front", "back")}}
+
+
 @router.get("/catalog/products/{pid}")
 async def get_product(pid: str, currency: Optional[Literal["INR", "USD", "GBP", "EUR", "AED"]] = None):
     doc = await db.catalog_products.find_one({"id": pid, "status": "active", **({f"prices.{currency}": {"$gt": 0}} if currency else {})}, {"_id": 0})
@@ -364,22 +377,59 @@ async def admin_products(request: Request, x_admin_pin: Optional[str] = Header(N
     return await _with_creators(await db.catalog_products.find({}, {"_id": 0}).sort("created_at", -1).to_list(2000))
 
 
+async def _admin_design(body: ProductIn, user: dict) -> Optional[dict]:
+    """The admin's own saved design linked to a shop product (the starting point for "Customise this design")."""
+    if not body.design_id:
+        return None
+    design = await _link_design(user, body.design_id)
+    if body.customisable:
+        await _make_layers_public(design, user)
+    return design
+
+
+async def _make_layers_public(design: dict, user: dict):
+    """Buyers open these layers in their own studio, so the layer previews must be viewable (full-size print files stay private)."""
+    paths = [l["src"][len("/api/files/"):] for l in design.get("front", []) + design.get("back", []) if l.get("kind") == "image" and str(l.get("src", "")).startswith("/api/files/")]
+    if paths:
+        await db.files.update_many({"path": {"$in": paths}, "owner_id": user["id"]}, {"$set": {"public": True}})
+
+
 @router.post("/admin/products")
-async def admin_add_product(body: ProductIn, request: Request, x_admin_pin: Optional[str] = Header(None)):
+async def admin_add_product(body: ProductIn, request: Request, x_admin_pin: Optional[str] = Header(None), user: dict = Depends(current_user)):
     admin(request, x_admin_pin)
     await _check_category(body.category_ids)
+    if body.customisable and not body.design_id:
+        raise HTTPException(400, "Link a saved design to make this product customisable")
     doc = {**body.model_dump(exclude={"design_id"}), "id": str(uuid.uuid4()), "creator_id": None, "created_at": now_iso()}
+    design = await _admin_design(body, user)
+    if design:
+        doc["design"] = design
     await db.catalog_products.insert_one(dict(doc))
-    return doc
+    return (await _with_creators([{k: v for k, v in doc.items() if k != "_id"}]))[0]
 
 
 @router.put("/admin/products/{pid}")
-async def admin_edit_product(pid: str, body: ProductIn, request: Request, x_admin_pin: Optional[str] = Header(None)):
+async def admin_edit_product(pid: str, body: ProductIn, request: Request, x_admin_pin: Optional[str] = Header(None), user: dict = Depends(current_user)):
     admin(request, x_admin_pin)
     await _check_category(body.category_ids)
-    r = await db.catalog_products.update_one({"id": pid}, {"$set": body.model_dump(exclude={"design_id"})})
-    if not r.matched_count:
+    old = await db.catalog_products.find_one({"id": pid}, {"_id": 0, "creator_id": 1, "design": 1})
+    if not old:
         raise HTTPException(404, "Product not found")
+    patch = body.model_dump(exclude={"design_id"})
+    if old.get("creator_id"):
+        patch.pop("customisable")  # creators' artwork is never handed out for editing
+    else:
+        if body.customisable and not body.design_id:
+            raise HTTPException(400, "Link a saved design to make this product customisable")
+        prev = old.get("design")
+        if body.design_id and body.design_id != (prev or {}).get("id"):
+            patch["design"] = await _admin_design(body, user)  # a different design linked
+        elif body.design_id and body.customisable:
+            await _make_layers_public(prev, user)
+    unset = {"design": ""} if not old.get("creator_id") and not body.design_id and old.get("design") else {}
+    await db.catalog_products.update_one({"id": pid}, {"$set": patch, **({"$unset": unset} if unset else {})})
+    if not old.get("creator_id") and old.get("design") and ("design" in patch or unset):
+        await release_files(design_srcs(old["design"]))  # the old link's files, unless a design or order still uses them
     return (await _with_creators([await db.catalog_products.find_one({"id": pid}, {"_id": 0})]))[0]
 
 

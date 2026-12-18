@@ -101,6 +101,9 @@ async def resolve_item(user: dict, body: OrderIn) -> dict:
     from config_store import design_price
 
     unit = design_price(cfg.products[product], design, body.currency)
+    if design.get("source_product"):  # a copy of a shop product ("Customise this design") costs at least the product itself
+        sp = await db.catalog_products.find_one({"id": design["source_product"], "creator_id": None}, {"_id": 0, "prices": 1})
+        unit = max(unit, float(((sp or {}).get("prices") or {}).get(body.currency) or 0))
     return {"kind": "share" if body.share_slug else "custom", "design_id": design["id"], "name": design["name"], "product": product,
             "color": design["color"], "photo": design.get("thumb"), "unit": int(round(unit * 100)), "snapshot": design}
 
@@ -183,7 +186,7 @@ def cancel_policy(o: dict) -> str:
     return "allowed" if o["status"] in ("created", "paid") else "processed"
 
 
-INTERNAL = ("partner", "fulfil_route", "fulfil_note", "np_label")  # print-partner / courier details only admins see
+INTERNAL = ("partner", "fulfil_route", "fulfil_note", "np_label", "retry")  # print-partner / courier details only admins see
 
 
 def _customer(o: dict) -> dict:
@@ -538,6 +541,7 @@ ADMIN_TABS = {
     "delivered": {"status": "delivered"},
     "cancelled": {"status": "cancelled"},
     "unpaid": {"status": "created"},
+    "notsent": {"fulfil_route": "qikink", "status": {"$in": ["paid", "printed"]}, "partner.status": {"$ne": "sent"}},  # paid, not yet with Qikink
     "all": {},
 }
 
@@ -557,7 +561,7 @@ def _admin_query(tab: str, q: Optional[str]) -> dict:
 @router.get("/admin/orders")
 async def admin_orders(
     request: Request,
-    tab: str = Query("all", pattern="^(todo|shipped|delivered|cancelled|unpaid|all)$"),
+    tab: str = Query("all", pattern="^(todo|shipped|delivered|cancelled|unpaid|notsent|all)$"),
     q: Optional[str] = Query(None, max_length=60),
     skip: int = Query(0, ge=0),
     limit: int = Query(200, ge=1, le=200),

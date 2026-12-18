@@ -95,10 +95,10 @@ async def plan(order: dict) -> dict:
     """{"route": "qikink"|"inhouse", "note": why in-house (if the partner was wanted), "sku", "designs"}."""
     inhouse = lambda note="": {"route": "inhouse", "note": note}
     if order.get("kind") == "catalog" and order.get("product_id"):
-        p = await db.catalog_products.find_one({"id": order["product_id"]}, {"_id": 0, "fulfilment": 1, "photos": 1, "design_id": 1})
+        p = await db.catalog_products.find_one({"id": order["product_id"]}, {"_id": 0, "fulfilment": 1, "photos": 1, "creator_id": 1, "design": 1})
         f = (p or {}).get("fulfilment") or {}
         if f.get("route") != "qikink":
-            if (p or {}).get("design_id"):  # creator product: follows the garment of its design
+            if (p or {}).get("creator_id") and (p or {}).get("design"):  # creator product: follows the garment of its design
                 return await _studio_plan(order, ((order.get("design_snapshot") or {}).get("design") or {}))
             return inhouse()
         code = (f.get("color_codes") or {}).get(str(order.get("color") or "").upper()) or f.get("color_code")
@@ -218,7 +218,8 @@ async def send(o: dict) -> dict:
             "name": "qikink", "status": "failed", "error": str(e), "attempt": attempt, "number": number, "tried_at": now}}})
         raise PartnerError(f"Qikink: {e}")
     await db.orders.update_one({"_id": o["_id"]}, {"$set": {"fulfil_route": "qikink", "fulfil_note": "", "partner": {
-        "name": "qikink", "status": "sent", "order_id": qid, "number": number, "attempt": attempt, "sku": p["sku"], "sent_at": now}}})
+        "name": "qikink", "status": "sent", "order_id": qid, "number": number, "attempt": attempt, "sku": p["sku"], "sent_at": now}},
+        "$unset": {"retry": ""}})
     return await db.orders.find_one({"_id": o["_id"]})
 
 
@@ -263,14 +264,133 @@ async def sync_open() -> int:
     return moved
 
 
+# ---------------------------------------------------------------- automatic retries + "paid but not sent" alert
+RETRY_DELAYS_MIN = [10, 30, 120, 360]  # wait after the 1st, 2nd, 3rd, 4th failed try; then give up (admin sends by hand)
+FIRST_TRY_GRACE_MIN = 10  # leave a just-paid order to on_paid first
+STUCK_SENDING_MIN = 15  # a send that never finished (server restarted mid-send)
+ALERT_AFTER_MIN = 120  # email the admin about paid Qikink orders still not sent after this long
+TICK = 10 * 60
+NOT_SENT = {"fulfil_route": "qikink", "status": {"$in": ["paid", "printed"]}, "partner.status": {"$ne": "sent"}}
+
+
+def _ago(minutes: float) -> str:
+    return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
+
+
+async def _mark_sent(o: dict, q: dict, number: str, attempt: int):
+    """Qikink has it after all (the reply was lost): record it as sent instead of sending a duplicate."""
+    now = datetime.now(timezone.utc).isoformat()
+    await db.orders.update_one({"_id": o["_id"]}, {"$set": {"fulfil_route": "qikink", "fulfil_note": "", "partner": {
+        "name": "qikink", "status": "sent", "order_id": str(q.get("order_id") or q.get("id") or ""), "number": number,
+        "attempt": attempt, "sent_at": now, "recovered": True}}, "$unset": {"retry": ""}})
+
+
+async def _already_at_qikink(o: dict) -> bool:
+    """Before retrying, ask Qikink whether the last try actually arrived (a timeout can hide a success)."""
+    pt = o.get("partner") or {}
+    attempt = int(pt.get("attempt") or 0) + (1 if pt.get("status") == "sending" else 0)
+    if attempt < 1:
+        return False
+    number = pt.get("number") if pt.get("status") == "failed" and pt.get("number") else qikink.order_number(o["id"], attempt)
+    q = await qikink.find_order(number)
+    if q:
+        await _mark_sent(o, q, number, attempt)
+        return True
+    return False
+
+
+async def _safe_lookup(o: dict) -> bool:
+    try:
+        return await _already_at_qikink(o)
+    except Exception as e:  # Qikink unreachable: the send below reports it
+        logger.info("qikink lookup %s: %s", o["id"], e)
+        return False
+
+
+async def retry_pass() -> int:
+    """Retries failed or never-sent Qikink orders with growing waits. Returns how many went through."""
+    if not (partner_ready() and auto_send()):
+        return 0
+    now = datetime.now(timezone.utc)
+    # 1) sends cut off half-way: did Qikink get it? If not, mark failed so step 2 retries it.
+    async for o in db.orders.find({**NOT_SENT, "partner.status": "sending", "partner.tried_at": {"$lt": _ago(STUCK_SENDING_MIN)}}).limit(50):
+        try:
+            if not await _already_at_qikink(o):
+                attempt = int((o.get("partner") or {}).get("attempt") or 0) + 1
+                await db.orders.update_one({"_id": o["_id"], "partner.status": "sending"}, {"$set": {
+                    "partner.status": "failed", "partner.error": "The send was interrupted", "partner.attempt": attempt,
+                    "partner.number": qikink.order_number(o["id"], attempt)}})
+        except Exception as e:
+            logger.info("qikink stuck send %s: %s", o["id"], e)
+    # 2) failed, or never sent (e.g. Qikink was down at payment time)
+    sent = 0
+    due = {**NOT_SENT, "partner.status": {"$nin": ["sent", "sending"]}, "retry.gave_up": {"$ne": True},
+           "created_at": {"$lt": _ago(FIRST_TRY_GRACE_MIN)},
+           "$or": [{"retry.next_at": {"$exists": False}}, {"retry.next_at": {"$lte": now.isoformat()}}]}
+    async for o in db.orders.find(due).limit(30):
+        tries = int((o.get("retry") or {}).get("tries") or 0) + 1
+        try:
+            if (o.get("partner") or {}).get("status") == "failed" and await _already_at_qikink(o):
+                sent += 1
+                continue
+            await send(o)
+            sent += 1
+        except Exception as e:
+            fresh = await db.orders.find_one({"_id": o["_id"]}, {"fulfil_route": 1, "partner.status": 1})
+            if not fresh or fresh.get("fulfil_route") != "qikink" or (fresh.get("partner") or {}).get("status") in ("sent", "sending"):
+                continue  # moved in-house, cancelled, or another worker got it
+            gave_up = tries > len(RETRY_DELAYS_MIN)
+            patch = {"retry.tries": tries, "retry.last_error": str(e)[:300], "retry.last_at": now.isoformat(), "retry.gave_up": gave_up}
+            if gave_up:
+                await db.orders.update_one({"_id": o["_id"]}, {"$set": patch, "$unset": {"retry.next_at": ""}})
+            else:
+                patch["retry.next_at"] = (now + timedelta(minutes=RETRY_DELAYS_MIN[tries - 1])).isoformat()
+                await db.orders.update_one({"_id": o["_id"]}, {"$set": patch})
+            logger.warning("qikink retry %s (%s) failed: %s", o["id"], tries, e)
+    return sent
+
+
+async def alert_pass() -> int:
+    """One email to the admin listing paid Qikink orders still not sent after ALERT_AFTER_MIN (each order once)."""
+    from mailer import send_email
+
+    to = (os.environ.get("ADMIN_ALERT_EMAIL") or os.environ.get("BUSINESS_EMAIL") or "").strip()
+    if "@" not in to:
+        return 0
+    late = await db.orders.find({**NOT_SENT, "created_at": {"$lt": _ago(ALERT_AFTER_MIN)}, "retry.alerted_at": {"$exists": False}},
+                                {"_id": 1, "id": 1, "design_name": 1, "partner": 1, "retry": 1, "fulfil_note": 1}).limit(50).to_list(50)
+    if not late:
+        return 0
+    now = datetime.now(timezone.utc).isoformat()
+    ids = [o["_id"] for o in late]
+    await db.orders.update_many({"_id": {"$in": ids}}, {"$set": {"retry.alerted_at": now}})  # claim first: no repeat emails
+
+    def why(o):
+        return ((o.get("retry") or {}).get("last_error") or (o.get("partner") or {}).get("error") or o.get("fulfil_note")
+                or ("Auto-send is off" if not auto_send() else "Qikink isn't set up" if not partner_ready() else "Not tried yet"))
+    rows = [(f"#{o['id'][:8].upper()}", o.get("design_name") or "", why(o)) for o in late]
+    text = "These paid orders are still not with Qikink. Open Admin → Orders → Not sent and press Send to Qikink, or print them in-house.\n\n" + \
+        "\n".join(f"{a}  {b}  {c}" for a, b, c in rows)
+    from html import escape
+    html = "<p>These paid orders are still not with Qikink. Open <b>Admin → Orders → Not sent</b> and press <b>Send to Qikink</b>, or print them in-house.</p><ul>" + \
+        "".join(f"<li><b>{escape(a)}</b> {escape(b)}: {escape(c)}</li>" for a, b, c in rows) + "</ul>"
+    if not await send_email(to, f"{len(rows)} paid order{'s' if len(rows) > 1 else ''} not sent to Qikink", html, text):
+        await db.orders.update_many({"_id": {"$in": ids}}, {"$unset": {"retry.alerted_at": ""}})  # try again next round
+        return 0
+    return len(rows)
+
+
 async def run_forever():
     await asyncio.sleep(180)
+    tick = 0
     while True:
-        try:
-            await sync_open()
-        except Exception as e:
-            logger.warning("partner sync failed: %s", e)
-        await asyncio.sleep(SYNC_EVERY)
+        for job in (retry_pass, alert_pass) + ((sync_open,) if tick % max(1, SYNC_EVERY // TICK) == 0 else ()):
+            try:
+                await job()
+            except Exception as e:
+                logger.warning("partner %s failed: %s", job.__name__, e)
+        tick += 1
+        await asyncio.sleep(TICK)
 
 
 # ---------------------------------------------------------------- admin
@@ -373,7 +493,10 @@ async def send_now(oid: str, request: Request, x_admin_pin: Optional[str] = Head
     if not o:
         raise HTTPException(404, "Order not found")
     try:
-        doc = await send(o)
+        if (o.get("partner") or {}).get("status") in ("failed", "sending") and partner_ready() and await _safe_lookup(o):
+            doc = await db.orders.find_one({"_id": o["_id"]})  # the earlier try did arrive: no duplicate
+        else:
+            doc = await send(o)
     except PartnerError as e:
         raise HTTPException(502, str(e))
     except RuntimeError as e:

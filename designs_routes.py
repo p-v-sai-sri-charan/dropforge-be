@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, conint, field_validator
 
 from core import current_user, db
 from svg_sanitize import sanitize_svg
@@ -42,6 +42,7 @@ class LayerM(BaseModel):
     text: Optional[TextMeta] = None
     badge: Optional[BadgeMeta] = None
     print_src: Optional[str] = Field(default=None, max_length=300, pattern=r"^/api/files/")  # full-size print file (large uploads)
+    px: Optional[List[conint(ge=1, le=100_000)]] = Field(default=None, min_length=2, max_length=2)  # print picture's pixel size (quality check)
 
     @field_validator("src")
     @classmethod
@@ -70,6 +71,7 @@ class DesignIn(BaseModel):
     back: List[LayerM] = Field(max_length=20)
     thumb: Optional[str] = Field(default=None, max_length=300)
     mockup: Optional[str] = Field(default=None, max_length=300)  # final front + back mockup PNG (used as the print reference on orders)
+    source_product: Optional[str] = Field(default=None, max_length=60)  # started from a shop product's "Customise this design"
 
 
 @router.get("/designs")

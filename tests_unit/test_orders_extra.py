@@ -81,5 +81,5 @@ def test_admin_orders_tabs_search_and_paging():
     assert [o["id"] for o in c.get("/api/admin/orders", params={"q": "moon"}).json() if o["id"].startswith("zz")] == ["zz0007abcd"]
     assert [o["id"] for o in c.get("/api/admin/orders", params={"q": "#ZZ0123"}).json()] == ["zz0123abcd"]
     counts = c.get("/api/admin/orders/counts").json()
-    assert counts["unpaid"] >= 100 and set(counts) == {"todo", "shipped", "delivered", "cancelled", "unpaid", "all"}
+    assert counts["unpaid"] >= 100 and set(counts) == {"todo", "shipped", "delivered", "cancelled", "unpaid", "notsent", "all"}
     assert c.get("/api/admin/orders", params={"tab": "nope"}).status_code == 422
